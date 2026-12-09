@@ -1,25 +1,25 @@
-import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import type { AgentConnection } from '@studio/events';
 import { log } from '../../log/index.js';
 import { devSwitches } from '../../env/dev-switches.js';
+import { hostExecutable } from '../../env/executable.js';
+import { userEnv, type Env } from '../../env/shell-env.js';
 import type { AgentBackend } from '../backend.js';
 import { StdioRpc } from './rpc.js';
 import { AcpSession, type AcpSessionOptions } from './session.js';
 
 const logger = log('agent-host');
 
-/** A real path, not `execSync('opencode --version')`: probing must not start a TUI. */
-function which(binary: string): string | undefined {
-  try {
-    const found = execFileSync('which', [binary], { encoding: 'utf8' }).trim();
-    return found === '' ? undefined : found;
-  } catch {
-    return undefined;
-  }
-}
-
-export function opencodeBin(): string | undefined {
-  return devSwitches.opencodeBin ?? which('opencode');
+/**
+ * A real path, not `execSync('opencode --version')`: probing must not start a TUI.
+ * The login-shell environment is the user's, not the project's: `hostExecutable` refuses a
+ * project-local binary, and the child is launched with the same environment it was found in.
+ */
+export async function opencodeBin(cwd: string): Promise<{ bin: string; env: Env } | undefined> {
+  const env = await userEnv();
+  if (devSwitches.opencodeBin !== undefined) return { bin: devSwitches.opencodeBin, env };
+  const bin = hostExecutable('opencode', cwd, env);
+  return bin === undefined ? undefined : { bin, env };
 }
 
 /**
@@ -27,10 +27,10 @@ export function opencodeBin(): string | undefined {
  * as a missing one, and only this tells them apart.
  */
 export async function probeAcpConnection(timeoutMs = 20_000): Promise<AgentConnection> {
-  const bin = opencodeBin();
-  if (bin === undefined) return { status: 'cli_missing', harness: 'opencode' };
+  const resolved = await opencodeBin(tmpdir());
+  if (resolved === undefined) return { status: 'cli_missing', harness: 'opencode' };
 
-  const peer = new StdioRpc(bin, ['acp'], { deadlineMs: timeoutMs });
+  const peer = new StdioRpc(resolved.bin, ['acp'], { env: resolved.env, deadlineMs: timeoutMs });
   try {
     const result = (await peer.request('initialize', { protocolVersion: 1, clientCapabilities: {} })) as {
       agentInfo?: { version?: string };
@@ -46,11 +46,15 @@ export async function probeAcpConnection(timeoutMs = 20_000): Promise<AgentConne
       detail: message,
     };
   } finally {
-    peer.close();
+    await peer.close();
   }
 }
 
-export function createAcpSession(options: Omit<AcpSessionOptions, 'bin'>): AgentBackend {
-  const bin = opencodeBin();
-  return new AcpSession({ ...options, bin: bin ?? 'opencode' });
+export async function createAcpSession(options: Omit<AcpSessionOptions, 'bin' | 'env'>): Promise<AgentBackend> {
+  const resolved = await opencodeBin(options.cwd);
+  // No bare-name fallback: a PATH the resolver just refused must not be searched again by `spawn`.
+  return new AcpSession({
+    ...options,
+    ...(resolved === undefined ? {} : { bin: resolved.bin, env: resolved.env }),
+  });
 }

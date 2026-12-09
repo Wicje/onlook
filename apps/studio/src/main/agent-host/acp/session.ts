@@ -13,12 +13,14 @@ import type {
   TurnTokens,
   WelcomeProject,
 } from '@studio/events';
+import type { Env } from '../../env/shell-env.js';
 import { readProjectAttachment } from '../../images/store.js';
 import { log as makeLog } from '../../log/index.js';
 import type { AgentBackend, BackendState, ModelPick } from '../backend.js';
 import { EventLog } from '../event-log.js';
 import type { TurnSummary } from '../event-log.js';
 import { buildPromptContent, formatArtifactAttachments, resolveAttachments, splitAttachments } from '../prompt-content.js';
+import { withOnlookPermissions } from './permissions.js';
 import { StdioRpc, type RpcHandlers } from './rpc.js';
 
 const logger = makeLog('agent-host');
@@ -30,8 +32,10 @@ const TERMINAL_TOOL_STATUS: ReadonlySet<string> = new Set(['completed', 'failed'
 
 export interface AcpSessionOptions {
   readonly cwd: string;
-  /** The `opencode` executable, resolved by the caller so this module does no PATH walking. */
-  readonly bin: string;
+  /** The `opencode` executable, resolved by the caller so this module does no PATH walking. Absent means it was not found: this session must not guess at one. */
+  readonly bin?: string;
+  /** The login-shell environment the executable was found in; absent means the inherited one. */
+  readonly env?: Env;
   readonly onEvent: (event: StudioEvent) => void;
   readonly onState: (state: BackendState) => void;
   readonly onConnection: (connection: AgentConnection) => void;
@@ -208,6 +212,17 @@ export class AcpSession implements AgentBackend {
   }
 
   private async connect(): Promise<void> {
+    const bin = this.opts.bin;
+    if (bin === undefined) {
+      // Nothing was resolved: never hand a bare name to `spawn`, which would search a PATH the
+      // resolver just refused.
+      const message = 'opencode was not found on the user PATH';
+      this.log.push({ type: 'session.error', message, code: 'cli_missing' });
+      this.opts.onConnection({ status: 'cli_missing', harness: 'opencode', detail: message });
+      this.publishState();
+      return;
+    }
+
     const handlers: RpcHandlers = {
       onNotification: (method, params) => this.onNotification(method, params),
       onRequest: (id, method, params) => this.onRequest(id, method, params),
@@ -219,7 +234,16 @@ export class AcpSession implements AgentBackend {
       onStderr: (text) => logger.debug('opencode acp stderr', { text: text.slice(0, 500) }),
     };
 
-    const peer = new StdioRpc(this.opts.bin, ['acp', '--cwd', this.cwd], { cwd: this.cwd, deadlineMs: 120_000 }, handlers);
+    // `acp` takes no `--cwd`: the project is the child's working directory, nothing else.
+    // The permission policy rides the environment: OpenCode reads it at startup, and the
+    // resolved env is the same one its executable was found in.
+    const childEnv = this.opts.env === undefined ? undefined : withOnlookPermissions(this.opts.env);
+    const peer = new StdioRpc(
+      bin,
+      ['acp'],
+      { cwd: this.cwd, ...(childEnv === undefined ? {} : { env: childEnv }), deadlineMs: 120_000 },
+      handlers,
+    );
     this.peer = peer;
 
     try {
@@ -266,9 +290,13 @@ export class AcpSession implements AgentBackend {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       logger.warn('opencode acp did not connect', { error: message });
+      // A handshake that failed leaves a live child behind: it would outlive the session and
+      // hold the worktree. Closing before announcing keeps the announced state the real one.
+      await peer.close(500);
       const missing = message.includes('could not start');
       this.log.push({ type: 'session.error', message, code: missing ? 'cli_missing' : 'unknown' });
       this.opts.onConnection({ status: missing ? 'cli_missing' : 'error', harness: 'opencode', detail: message });
+      this.publishState();
     }
   }
 
@@ -450,9 +478,15 @@ export class AcpSession implements AgentBackend {
         label: option.name ?? option.optionId,
         // `reject_always` is ACP's own "never again" button; it has no chip of its own, and deny is
         // the truthful label. The option id still travels, so the agent gets exactly what was chosen.
-        kind: option.kind === 'allow_always' ? 'allow_always' : option.kind === 'reject_once' || option.kind === 'reject_always' ? 'reject_once' : 'allow_once',
+        // An unknown kind is never drawn as consent: only an explicit allow becomes one.
+        kind: option.kind === 'allow_always' ? 'allow_always' : option.kind === 'allow_once' ? 'allow_once' : 'reject_once',
       }));
     const requestId = String(id);
+    // A repeated id would replace the first request and leave it unanswerable forever.
+    if (this.permissions.has(requestId)) {
+      this.peer?.respondError(id, -32600, `duplicate permission request id ${requestId}`);
+      return;
+    }
     this.permissions.set(requestId, {
       rpcId: id,
       toolCallId,
@@ -547,8 +581,28 @@ export class AcpSession implements AgentBackend {
     );
   }
 
+  /** A turn that ends with requests still parked would leave the composer waiting forever. */
+  private settlePermissions(): void {
+    if (this.permissions.size === 0) return;
+    for (const [requestId, pending] of this.permissions) {
+      if (this.peer !== undefined && !this.peer.isClosed) {
+        this.peer.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } });
+      }
+      this.log.push({
+        type: 'permission.resolved',
+        requestId,
+        toolCallId: pending.toolCallId,
+        outcome: 'canceled',
+        dismissed: true,
+      });
+    }
+    this.permissions.clear();
+    this.log.unparkQuestion();
+  }
+
   private finishTurn(stopReason: string, usage?: unknown): void {
     this.closeBlocks();
+    this.settlePermissions();
     for (const [toolCallId, open] of this.openTools) {
       this.log.push({ type: 'tool.end', toolCallId, status: 'canceled', errorMessage: 'the turn ended' });
       open.status = 'canceled';
@@ -578,6 +632,7 @@ export class AcpSession implements AgentBackend {
     if (!this.log.isTurnLive) return;
     this.log.push({ type: 'session.error', message });
     this.closeBlocks();
+    this.settlePermissions();
     for (const toolCallId of this.openTools.keys()) {
       this.log.push({ type: 'tool.end', toolCallId, status: 'canceled', errorMessage: message });
     }
@@ -642,11 +697,15 @@ export class AcpSession implements AgentBackend {
 
   respond(requestId: string, optionId: string): boolean {
     const pending = this.permissions.get(requestId);
-    if (pending === undefined || this.peer === undefined) return false;
+    if (pending === undefined || this.peer === undefined || this.peer.isClosed) return false;
+    // The agent only understands an option it offered: refuse before consuming the request or
+    // answering, so a stale or made-up id leaves the question open instead of resolving it wrong.
+    const chosen = pending.options.find((option) => option.optionId === optionId);
+    if (chosen === undefined) return false;
     this.permissions.delete(requestId);
     this.peer.respond(pending.rpcId, { outcome: { outcome: 'selected', optionId } });
-    const chosen = pending.options.find((option) => option.optionId === optionId);
-    this.log.unparkQuestion();
+    // Still parked while another request waits: unparking now would say the turn resumed.
+    if (this.permissions.size === 0) this.log.unparkQuestion();
     this.log.push({
       type: 'permission.resolved',
       requestId,
@@ -664,19 +723,9 @@ export class AcpSession implements AgentBackend {
   }
 
   async dismissQuestion(): Promise<boolean> {
-    const [first] = this.permissions.entries();
-    if (first === undefined || this.peer === undefined) return false;
-    const [requestId, pending] = first;
-    this.permissions.delete(requestId);
-    this.peer.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } });
-    this.log.unparkQuestion();
-    this.log.push({
-      type: 'permission.resolved',
-      requestId,
-      toolCallId: pending.toolCallId,
-      outcome: 'canceled',
-      dismissed: true,
-    });
+    if (this.permissions.size === 0 || this.peer === undefined || this.peer.isClosed) return false;
+    // The contract is every open question, not the first one in map order.
+    this.settlePermissions();
     this.publishState();
     return true;
   }
@@ -697,10 +746,7 @@ export class AcpSession implements AgentBackend {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    for (const [requestId, pending] of this.permissions) {
-      this.peer?.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } });
-      this.permissions.delete(requestId);
-    }
+    this.settlePermissions();
     if (this.sessionId !== undefined && this.peer !== undefined && !this.peer.isClosed) {
       this.peer.notify('session/cancel', { sessionId: this.sessionId });
     }
@@ -715,7 +761,7 @@ export class AcpSession implements AgentBackend {
       if (tally !== undefined) this.opts.onTurnEnded?.({ ...tally, stopReason: 'interrupted' });
     }
     this.streaming = false;
-    this.peer?.close();
+    await this.peer?.close();
     this.publishState();
     this.opts.onEnded?.({ reason: 'interrupted', durationMs: 0, turnCount: this.log.turnCount });
   }

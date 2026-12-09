@@ -1684,7 +1684,7 @@ export class AgentHost {
 
     if (plan.kind === 'acp') {
       const restored = readTranscript(cwd, 'acp');
-      const acp = createAcpSession({
+      const acp = await createAcpSession({
         cwd,
         ...(model === undefined ? {} : { model }),
         ...permissionMode,

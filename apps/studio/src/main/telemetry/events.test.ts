@@ -92,6 +92,7 @@ const PERMITTED: Record<string, string> = {
   'frame_quote_placed.by': 'an enumerated placer, agent or studio',
   'frame_quote_placed.node': 'an enumerated node kind, frame or artifact',
   'frame_quote_placed.onto': 'an enumerated placement, new or existing',
+  'project_opened.placement': 'an enumerated id: in-place for a folder an outside agent shows in place (ONL-3462)',
   'frame_quote_lifted.node': 'an enumerated node kind, frame or artifact',
   'frame_quote_lifted.trigger': 'an enumerated lift trigger: a look, the turn ending, or a page load',
   'artifact_edited.first_write': 'a flag',
@@ -136,6 +137,7 @@ const PROSE_SHAPES = [
 const PROSE_PERMITTED: Record<string, string> = {
   error_message: 'a diagnostic, through `scrubMessage`',
   'report_submitted.message': 'the report the user asked to send (ONL-2350)',
+  'app_opened_from_link.utm_content': 'a standard UTM tag, capped at 200 printable ASCII chars (ONL-3364)',
 };
 
 // Measures and enumerated ids, spelled out: anything else a prose-shaped name declares could be prose, an alias of `string` included.
@@ -178,6 +180,7 @@ const MAIN_EVENTS: Record<string, readonly string[]> = {
     'project_id',
     'dev_server_source',
     'source',
+    'placement',
     'text_node_count',
     'image_node_count',
     'artifact_node_count',
@@ -329,8 +332,8 @@ describe('what a registered event is allowed to declare (ONL-2486, ONL-2488, ONL
     ]);
   });
 
-  it('permits prose in exactly two properties, so a third carve-out cannot be added silently (ONL-2350)', () => {
-    expect(Object.keys(PROSE_PERMITTED)).toEqual(['error_message', 'report_submitted.message']);
+  it('permits prose in exactly three properties, so a fourth carve-out cannot be added silently (ONL-2350)', () => {
+    expect(Object.keys(PROSE_PERMITTED)).toEqual(['error_message', 'report_submitted.message', 'app_opened_from_link.utm_content']);
   });
 
   it('moves the two maps together: each event declares the same properties on both sides, bar the id main derives', () => {

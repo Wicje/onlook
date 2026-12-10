@@ -4,23 +4,27 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 interface Step {
+  id?: string;
   name?: string;
   uses?: string;
   if?: string;
   run?: string;
   env?: Record<string, string>;
   with?: Record<string, unknown>;
+  'continue-on-error'?: boolean;
 }
 interface Job {
   permissions?: Record<string, string>;
   if?: string;
-  needs?: string[];
+  needs?: string | string[];
+  outputs?: Record<string, string>;
   'runs-on'?: unknown;
   env?: Record<string, string>;
   steps?: Step[];
 }
 interface Workflow {
   permissions?: Record<string, string>;
+  concurrency?: { group: string; 'cancel-in-progress': boolean };
   on: {
     pull_request?: unknown;
     push?: { branches: string[] };
@@ -130,19 +134,41 @@ test('every Linux job that installs dependencies runs on the runner Verify pins'
   expect(ubuntu.filter(({ runner }) => runner !== pinned)).toEqual([]);
 });
 
-test('Windows runtime checks run on every PR and main push', () => {
+test('Windows runtime checks run on every PR outside the light lane and every main push', () => {
   const { parsed } = workflow('ci.yml');
   expect(Object.hasOwn(parsed.on, 'pull_request')).toBe(true);
   expect(parsed.on.push?.branches).toEqual(['main']);
   const windows = parsed.jobs['windows'];
-  expect(windows?.if).toBeUndefined();
+  expect(windows?.needs).toBe('lane');
+  expect(windows?.if).toBe("${{ !cancelled() && needs.lane.outputs.lane != 'light' }}");
   const runtime = windows?.steps?.find((step) => step.run === 'bun run test:windows');
   expect(runtime).toBeDefined();
   expect(runtime?.if).toBeUndefined();
 });
 
-test('unsigned Windows packaging and upload require an explicit manual dispatch opt-in', () => {
+test('the lane is chosen where it is used, and only a light answer skips a check', () => {
   const { source, parsed } = workflow('ci.yml');
+  for (const job of ['lane', 'verify']) {
+    const choose = parsed.jobs[job]?.steps?.find((step) => step.id === 'lane');
+    expect(choose).toMatchObject({ run: 'bun scripts/ci-lane.ts', 'continue-on-error': true });
+    expect(choose?.if).toBeUndefined();
+  }
+  expect(parsed.jobs['lane']?.outputs).toEqual({ lane: '${{ steps.lane.outputs.lane }}' });
+  expect(source).not.toContain("'full'");
+  const lightOnly = (parsed.jobs['verify']?.steps ?? []).filter((step) => step.if?.includes("== 'light'"));
+  expect(lightOnly.map((step) => step.name)).toEqual(['Touched tests']);
+});
+
+test('the light lane runs touched PTY files the way test:pty runs the suite', () => {
+  const manifest = JSON.parse(readFileSync(join(import.meta.dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> };
+  const runner = manifest.scripts['test:pty']!.replace('node scripts/check-node.mjs && ', '').replace(" 'apps/studio/src/main/**/*.pty.ts'", '');
+  const touched = workflow('ci.yml').parsed.jobs['verify']?.steps?.find((step) => step.name === 'Touched tests');
+  expect(touched?.run).toContain(`${runner} "\${pty[@]}"`);
+});
+
+test('unsigned Windows packaging and upload run on every main push and opted-in dispatch', () => {
+  const { source, parsed } = workflow('ci.yml');
+  expect(parsed.on.push).toEqual({ branches: ['main'] });
   expect(parsed.on.workflow_dispatch?.inputs['package']).toMatchObject({ type: 'boolean', default: false });
   const windows = parsed.jobs['windows'];
   const packaging = windows?.steps?.find((step) => step.run === 'bun run build:windows');
@@ -150,12 +176,24 @@ test('unsigned Windows packaging and upload require an explicit manual dispatch 
   expect(packaging).toBeDefined();
   expect(upload).toBeDefined();
   for (const step of [packaging, upload]) {
-    expect(step?.if).toBe("${{ github.event_name == 'workflow_dispatch' && inputs.package }}");
+    expect(step?.if).toBe("${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.package) }}");
+    expect(step).not.toHaveProperty('continue-on-error');
   }
+  expect(windows).not.toHaveProperty('continue-on-error');
+  expect(upload?.with?.['if-no-files-found']).toBe('error');
   expect(packaging?.env?.['ONLOOK_WINDOWS_ALLOW_UNSIGNED']).toBe('1');
+  expect(packaging?.env?.['STUDIO_CLOUD_BUILD']).toBe('0');
   expect(source.match(/ONLOOK_WINDOWS_ALLOW_UNSIGNED/g)).toHaveLength(1);
   expect(parsed.env?.['ONLOOK_WINDOWS_ALLOW_UNSIGNED']).toBeUndefined();
   expect(windows?.env?.['ONLOOK_WINDOWS_ALLOW_UNSIGNED']).toBeUndefined();
+});
+
+test('each main push has its own CI group while stale PR runs can be cancelled', () => {
+  const { parsed } = workflow('ci.yml');
+  expect(parsed.concurrency).toEqual({
+    group: "ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.run_id || github.event.pull_request.number || github.ref }}",
+    'cancel-in-progress': true,
+  });
 });
 
 test('Windows dependency downloads do not share a cross-run cache', () => {

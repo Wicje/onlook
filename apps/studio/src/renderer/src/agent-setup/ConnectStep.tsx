@@ -1,3 +1,4 @@
+import { Icon } from '@astryxdesign/core/Icon';
 import { useCallback, useEffect, useState } from 'react';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { Text } from '@astryxdesign/core/Text';
@@ -5,7 +6,7 @@ import { GlyphSlot } from '@studio/chat-ui';
 import { t } from '@studio/i18n';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { isSetupHarnessId, type HarnessId, type SetupEntryPoint } from '@studio/events';
-import { HarnessTile } from '@studio/onboarding-ui';
+import { AgentAppsSection, HarnessTile, type AgentAppsSectionProps } from '@studio/onboarding-ui';
 import { markFor } from '@studio/onboarding-ui/state';
 import { OnboardingAccount, OnboardingDisplayHeading, OnboardingFooter, OnboardingHeading } from '../onboarding/OnboardingParts.js';
 import { OnboardingShell } from '../onboarding/OnboardingShell.js';
@@ -16,6 +17,13 @@ import { claudeTileState, codexTileState } from '../agents/mapping.js';
 import { SetupDialogHost, setupStrings } from './SetupDialogHost.js';
 import { useAgentSetupStore, type AgentSetupState } from './store.js';
 import { useSettingsStore } from '../settings/store.js';
+import { useFlag } from '../flags/store.js';
+import { hasAgentApp, openAgentSetup, refreshAgentApps, setUpAgentApps, useAgentAppsStore } from '../agent/agentApps.js';
+import { CheckIcon } from '../icons/glyphs.js';
+import { agentAppGlyph } from '../agent/AgentAppsDialogHost.js';
+import type { AgentAppId } from '@studio/events';
+
+const MARK_GROUPS: readonly (readonly [AgentAppId, ...AgentAppId[]])[] = [['claude-code', 'claude-desktop'], ['codex'], ['antigravity']];
 
 export type ConnectFacts = Pick<AgentSetupState, 'claude' | 'claudeSettled' | 'codex' | 'codexSignInAttempted' | 'touched'>;
 
@@ -27,7 +35,7 @@ interface ConnectFooterProps {
 
 /** The CLIs this machine already has: nothing to install and nothing to sign in to. */
 export const CLI_AGENTS = ['opencode', 'freebuff'] as const;
-export type CliAgent = (typeof CLI_AGENTS)[number];
+type CliAgent = (typeof CLI_AGENTS)[number];
 
 export interface ConnectStepViewProps extends ConnectFooterProps {
   facts: ConnectFacts;
@@ -37,12 +45,18 @@ export interface ConnectStepViewProps extends ConnectFooterProps {
   aside?: React.ReactNode;
   preferred?: HarnessId;
   onMakePreferred?: (harness: HarnessId) => void;
-  /** Given, the screen offers the local CLIs beside the two managed agents. */
+  /** Given, the screen offers the local CLIs beside the managed agents. */
   cliHarness?: CliAgent;
   onPickCli?: (harness: CliAgent) => void;
+  /** Splits the step into subscriptions and agent apps; absent, the step offers subscriptions alone. */
+  agentApps?: Omit<AgentAppsSectionProps, 'title' | 'buttonLabel'>;
 }
 
-export function ConnectStepView({ facts, isContinueEnabled: enabled, onTap, onContinue, hasBack = false, onBack, onSkip, aside, preferred, onMakePreferred, cliHarness, onPickCli }: ConnectStepViewProps): React.JSX.Element {
+function SectionLabel({ children }: { children: string }): React.JSX.Element {
+  return <Text type="supporting" weight="medium" color="secondary">{children}</Text>;
+}
+
+export function ConnectStepView({ facts, isContinueEnabled: enabled, onTap, onContinue, hasBack = false, onBack, onSkip, aside, preferred, onMakePreferred, cliHarness, onPickCli, agentApps }: ConnectStepViewProps): React.JSX.Element {
   const strings = setupStrings().ui;
   const split = aside !== undefined;
   const claudeTile = claudeTileState(facts);
@@ -54,16 +68,31 @@ export function ConnectStepView({ facts, isContinueEnabled: enabled, onTap, onCo
     <OnboardingShell data-testid="onboarding-agents" aside={aside} headerEnd={split ? <OnboardingAccount /> : undefined}>
       <VStack width="100%" gap={8} align="start">
         {split
-          ? <OnboardingDisplayHeading title="onboarding.agents.title" subtitle="onboarding.agents.subtitle" />
+          ? <OnboardingDisplayHeading title="onboarding.agents.title" {...(agentApps === undefined ? { subtitle: 'onboarding.agents.subtitle' as const } : {})} />
           : <OnboardingHeading title="onboarding.agents.title" subtitle="onboarding.agents.subtitle" />}
-        {/* Beside a picture the agents stack as rows, so each one's loading and done states read down the list. */}
-        <HStack width="100%" align="stretch" data-testid="onboarding-agent-row"
-          gap={split ? 0 : 2}
-          style={split ? { flexDirection: 'column', border: '0.5px solid var(--color-border)', borderRadius: 12, overflow: 'hidden' } : undefined}>
-          <HarnessTile tile={claudeTile} strings={strings} glyphs={TILE_GLYPHS} onSelect={() => onTap('claude')} {...preference('claude')} layout={split ? 'row' : 'tile'} testId="onboarding-tile-claude" />
-          <HarnessTile tile={codexTile} strings={strings} glyphs={TILE_GLYPHS} onSelect={() => onTap('codex')} {...preference('codex')} layout={split ? 'row' : 'tile'} hasDivider={split} testId="onboarding-tile-codex" />
-          <HarnessTile tile={{ kind: 'coming-soon', id: 'other' }} strings={strings} glyphs={TILE_GLYPHS} layout={split ? 'row' : 'tile'} hasDivider={split} testId="onboarding-tile-coming-soon-other" />
-        </HStack>
+        {split && agentApps !== undefined ? (
+          <VStack width="100%" gap={6}>
+            <VStack width="100%" gap={2}>
+              <SectionLabel>{t('onboarding.agents.subscriptions')}</SectionLabel>
+              <HStack width="100%" align="stretch" data-testid="onboarding-agent-row" gap={0} style={{ flexDirection: 'column', border: '0.5px solid var(--color-border)', borderRadius: 12, overflow: 'hidden' }}>
+                <HarnessTile tile={claudeTile} strings={strings} glyphs={TILE_GLYPHS} onSelect={() => onTap('claude')} {...preference('claude')} layout="row" testId="onboarding-tile-claude" />
+                <HarnessTile tile={codexTile} strings={strings} glyphs={TILE_GLYPHS} onSelect={() => onTap('codex')} {...preference('codex')} layout="row" hasDivider testId="onboarding-tile-codex" />
+              </HStack>
+            </VStack>
+            <VStack width="100%" gap={2}>
+              <SectionLabel>{t('onboarding.agents.agentApps')}</SectionLabel>
+              <AgentAppsSection {...agentApps} title={t('onboarding.agentApps.title')} buttonLabel={t(agentApps.isConnected ? 'onboarding.agents.manage' : 'onboarding.agentApps.connect')} />
+            </VStack>
+          </VStack>
+        ) : (
+          <HStack width="100%" align="stretch" data-testid="onboarding-agent-row"
+            gap={split ? 0 : 2}
+            style={split ? { flexDirection: 'column', border: '0.5px solid var(--color-border)', borderRadius: 12, overflow: 'hidden' } : undefined}>
+            <HarnessTile tile={claudeTile} strings={strings} glyphs={TILE_GLYPHS} onSelect={() => onTap('claude')} {...preference('claude')} layout={split ? 'row' : 'tile'} testId="onboarding-tile-claude" />
+            <HarnessTile tile={codexTile} strings={strings} glyphs={TILE_GLYPHS} onSelect={() => onTap('codex')} {...preference('codex')} layout={split ? 'row' : 'tile'} hasDivider={split} testId="onboarding-tile-codex" />
+            <HarnessTile tile={{ kind: 'coming-soon', id: 'other' }} strings={strings} glyphs={TILE_GLYPHS} layout={split ? 'row' : 'tile'} hasDivider={split} testId="onboarding-tile-coming-soon-other" />
+          </HStack>
+        )}
         {onPickCli === undefined ? null : (
           // A second row, not another tile: these need no setup, so they read as a shortcut.
           <VStack width="100%" gap={2} data-testid="onboarding-cli-agents">
@@ -143,11 +172,30 @@ export function ConnectStep({ entryPoint, onContinue, hasBack, onBack, onSkip, a
       : firstSetup !== undefined && connected.includes(firstSetup)
         ? firstSetup
         : firstConnected;
+  const isAgentSetupOn = useFlag('outsideAgentSetup');
+  const appRows = useAgentAppsStore((s) => s.rows);
+  const arrived = useAgentAppsStore((s) => s.arrived);
+  const hasApp = useAgentAppsStore((s) => hasAgentApp(s));
+  useEffect(() => {
+    if (isAgentSetupOn) void refreshAgentApps();
+  }, [isAgentSetupOn]);
+  const apps = setUpAgentApps(appRows);
+  const agentApps = isAgentSetupOn
+    ? {
+        marks: MARK_GROUPS.map((group) => {
+          const tone = group.some((id) => arrived.includes(id)) ? 'live' as const : group.some((id) => apps.includes(id)) ? 'done' as const : undefined;
+          return { glyph: agentAppGlyph(group[0]), ...(tone === undefined ? {} : { tone }) };
+        }),
+        isConnected: apps.length > 0,
+        onPress: () => openAgentSetup({ entryPoint: 'onboarding' }),
+        doneGlyph: <Icon icon={CheckIcon} size="sm" color="inherit" />,
+      }
+    : undefined;
   return (
     <>
       <ConnectStepView
         facts={facts}
-        isContinueEnabled={cli !== undefined || canContinue(facts)}
+        isContinueEnabled={cli !== undefined || canContinue(facts) || (isAgentSetupOn && hasApp)}
         cliHarness={cli}
         onPickCli={(harness) => {
           setCli(harness);
@@ -163,6 +211,7 @@ export function ConnectStep({ entryPoint, onContinue, hasBack, onBack, onSkip, a
         {...(hasBack === undefined ? {} : { hasBack })}
         {...(onBack === undefined ? {} : { onBack })}
         {...(onSkip === undefined ? {} : { onSkip })}
+        {...(agentApps === undefined ? {} : { agentApps })}
       />
       {open === null ? null : (
         <SetupDialogHost

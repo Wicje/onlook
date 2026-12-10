@@ -40,7 +40,8 @@ import {
   type BlankClaim,
 } from './blank.js';
 import { createWorkspaceFromPlan } from './index.js';
-import type { GitResult } from './git.js';
+import * as workspaceGit from './git.js';
+import type { CommitRead, GitResult } from './git.js';
 import { knownProject, listWorkspaces, rememberProject, resetWorkspaceCache, workspacePathFor } from './store.js';
 import { initTelemetry, peekQueueForTesting, resetTelemetryForTesting, setAppForTesting } from '../telemetry/index.js';
 
@@ -123,6 +124,40 @@ function importedOnDisk(name: string): WorkspaceCreated {
 
 
 describe('claim + init + cut — the happy path up to registration', () => {
+  it.each(['blank', 'copied'] as const)('refuses a successful silent cut when the project folder is missing and commit reads are empty (%s)', async (origin) => {
+    useOwnWorkspaceRoot('silent-cut');
+    const claimed = claimBlankBucket();
+    if (!claimed.ok) throw new Error(claimed.reason);
+    const plan = { ...constructBlankPlan(claimed.claim), origin };
+    const silent: GitResult = { ok: true, out: '', err: '', timedOut: false, missing: false, exitCode: 0 };
+    const add = spyOn(workspaceGit, 'addWorktree').mockResolvedValue(silent);
+    const read = spyOn(workspaceGit, 'readCommit').mockResolvedValue({ kind: 'failed', reason: 'command-failed' });
+    const remove = spyOn(workspaceGit, 'removeWorktree').mockResolvedValue(silent);
+    const removeBranch = spyOn(workspaceGit, 'deleteBranch').mockResolvedValue(silent);
+    const reported: GitResult[] = [];
+    try {
+      const created = await createWorkspaceFromPlan(plan, (result) => reported.push(result));
+
+      expect(created).toMatchObject({ ok: false, reason: 'create-failed' });
+      if (created.ok) throw new Error('a missing project folder was accepted');
+      expect(created.detail).toContain('Git');
+      expect(created.detail).toContain('try again');
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toMatchObject({ ok: false, exitCode: 0, timedOut: false, missing: false });
+      if (origin === 'copied') expect(created).toHaveProperty('copyFailure', { step: 'worktree_cut', cause: 'git_failed' });
+      else expect(created).not.toHaveProperty('copyFailure');
+      expect(remove).toHaveBeenCalledWith(plan.sourceRepoRoot, plan.workspacePath);
+      expect(removeBranch).toHaveBeenCalledWith(plan.sourceRepoRoot, plan.branchName);
+      expect(existsSync(plan.workspacePath)).toBe(false);
+      expect(knownProject(plan.workspacePath)).toBeUndefined();
+    } finally {
+      add.mockRestore();
+      read.mockRestore();
+      remove.mockRestore();
+      removeBranch.mockRestore();
+    }
+  });
+
   it('reports a cut git refused, with the result git gave', async () => {
     useOwnWorkspaceRoot('cut-refused');
     const claimed = claimBlankBucket();
@@ -385,7 +420,7 @@ describe('rollback — every residue, in order', () => {
 });
 
 describe('the boot sweep — marked buckets only', () => {
-  it('cleans both archived chats and drafts after a successful erase and seals late draft writes', () => {
+  it('cleans both archived chats and drafts after a successful erase and seals late draft writes', async () => {
     useOwnWorkspaceRoot('sweep-chats-drafts');
     const crashed = claimOnDisk();
     const sibling = claimOnDisk();
@@ -398,17 +433,17 @@ describe('the boot sweep — marked buckets only', () => {
         archiveChat(cwd, harness, { sessionId: `archived-${harness}`, events: [] });
       }
     }
-    flushAllDomains();
+    await flushAllDomains();
     expect(sweepBlankBuckets()).toEqual([crashed.bucket.identityDir]);
     writeComposerDraft(crashedKey, { text: 'late write', images: [] });
-    flushAllDomains();
+    await flushAllDomains();
     expect(readComposerDraft(crashedKey).text).toBe('');
     expect(readComposerDraft(siblingKey).text).toBe('unsent');
     for (const harness of ['claude', 'appserver'] as const) {
       expect(readArchivedChats(crashedKey, harness)).toEqual([]);
       expect(readArchivedChats(siblingKey, harness)).toHaveLength(1);
     }
-    resetComposerDraftsCache();
+    await resetComposerDraftsCache();
     resetChatHistoryCache();
     expect(readComposerDraft(crashedKey).text).toBe('');
     expect(readComposerDraft(siblingKey).text).toBe('unsent');
@@ -416,20 +451,20 @@ describe('the boot sweep — marked buckets only', () => {
     expect(readArchivedChats(siblingKey, 'claude')).toHaveLength(1);
   });
 
-  it('keeps chats and drafts when erase fails, without sealing a project that still exists', () => {
+  it('keeps chats and drafts when erase fails, without sealing a project that still exists', async () => {
     useOwnWorkspaceRoot('sweep-state-rm-fails');
     const crashed = claimOnDisk();
     const cwd = canonicalPath(crashed.bucket.worktree);
     writeComposerDraft(cwd, { text: 'unsent', images: [] });
     archiveChat(cwd, 'claude', { sessionId: 'kept', events: [] });
-    flushAllDomains();
+    await flushAllDomains();
     expect(sweepBlankBuckets({ rm: () => { throw new Error('refused'); } })).toEqual([]);
     expect(existsSync(crashed.bucket.identityDir)).toBe(true);
     expect(readArchivedChats(cwd, 'claude')).toHaveLength(1);
     expect(readComposerDraft(cwd).text).toBe('unsent');
     writeComposerDraft(cwd, { text: 'still editable', images: [] });
-    flushAllDomains();
-    resetComposerDraftsCache();
+    await flushAllDomains();
+    await resetComposerDraftsCache();
     resetChatHistoryCache();
     expect(readComposerDraft(cwd).text).toBe('still editable');
     expect(readArchivedChats(cwd, 'claude')).toHaveLength(1);
@@ -441,7 +476,7 @@ describe('the boot sweep — marked buckets only', () => {
     const cwd = canonicalPath(crashed.bucket.worktree);
     writeComposerDraft(cwd, { text: 'unsent', images: [] });
     archiveChat(cwd, 'claude', { sessionId: 'kept', events: [] });
-    flushAllDomains();
+    await flushAllDomains();
     const path = join(process.env['STUDIO_STATE_ROOT']!, 'composer-drafts.json');
     const bytes = JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), version: 99 });
     writeFileSync(path, bytes);
@@ -545,7 +580,15 @@ describe('the boot sweep — marked buckets only', () => {
 });
 
 describe('the cut records its head (ONL-2351)', () => {
-  it('a clean cut queues workspace_created with head_matches true, the hashed identity, and no path', async () => {
+  const scenarios: { label: string; base?: CommitRead; head?: CommitRead; outcome: 'match' | 'mismatch' | 'read-failed'; error?: string }[] = [
+    { label: 'matching commits', outcome: 'match' },
+    { label: 'different commits', base: { kind: 'read', commit: 'different-base' }, outcome: 'mismatch', error: 'WorktreeHeadMismatchError' },
+    { label: 'a failed base read', base: { kind: 'failed', reason: 'command-failed' }, outcome: 'read-failed', error: 'WorktreeHeadReadError' },
+    { label: 'a timed-out head read', head: { kind: 'failed', reason: 'timed-out' }, outcome: 'read-failed', error: 'WorktreeHeadReadError' },
+    { label: 'both reads failing', base: { kind: 'failed', reason: 'missing-ref' }, head: { kind: 'failed', reason: 'not-a-repository' }, outcome: 'read-failed', error: 'WorktreeHeadReadError' },
+  ];
+
+  it.each(scenarios)('completes creation with $label and reports only its diagnostic', async (scenario) => {
     useOwnWorkspaceRoot('head-check');
     const savedKey = process.env['STUDIO_POSTHOG_KEY'];
     const savedState = process.env['STUDIO_STATE_ROOT'];
@@ -556,18 +599,38 @@ describe('the cut records its head (ONL-2351)', () => {
     setAppForTesting({ getPath: () => scratch, getVersion: () => '0.0.0-test', getLocale: () => 'en-US', isPackaged: false });
     const realFetch = globalThis.fetch;
     globalThis.fetch = (() => Promise.resolve(new Response('{"status":1}'))) as unknown as typeof fetch;
+    const realRead = workspaceGit.readCommit;
+    const readSpy = spyOn(workspaceGit, 'readCommit').mockImplementation((cwd, ref) => {
+      const override = ref === 'HEAD' ? scenario.head : scenario.base;
+      return override === undefined ? realRead(cwd, ref) : Promise.resolve(override);
+    });
     try {
       resetTelemetryForTesting();
       initTelemetry();
       const claim = await makeBlank();
       const [event] = peekQueueForTesting().filter((e) => e.event === 'workspace_created');
       expect(event).toBeDefined();
-      expect(event!.properties['head_matches']).toBe(true);
+      expect(event!.properties['head_check']).toBe(scenario.outcome);
+      expect(event!.properties['head_matches']).toBe(scenario.outcome === 'read-failed' ? null : scenario.outcome === 'match');
       expect(event!.properties['base_kind']).toBe('local-main');
       expect(typeof event!.properties['project_id']).toBe('string');
       expect(JSON.stringify(event!.properties)).not.toContain(claim.bucket.worktree);
-      expect(peekQueueForTesting().some((e) => e.event === '$exception')).toBe(false);
+      expect(JSON.stringify(event!.properties)).not.toContain(sh(claim.bucket.worktree, ['rev-parse', 'HEAD']));
+      expect(JSON.stringify(event!.properties)).not.toContain('different-base');
+      expect(existsSync(join(claim.bucket.worktree, 'index.html'))).toBe(true);
+      const errors = peekQueueForTesting().filter((entry) => entry.event === '$exception');
+      expect(errors.map((entry) => entry.properties['$exception_type'])).toEqual(scenario.error === undefined ? [] : [scenario.error]);
+      if (scenario.outcome === 'read-failed') {
+        const reasons = {
+          base_read_failure: scenario.base?.kind === 'failed' ? scenario.base.reason : null,
+          head_read_failure: scenario.head?.kind === 'failed' ? scenario.head.reason : null,
+        };
+        expect(event!.properties).toMatchObject(reasons);
+        expect(errors[0]!.properties).toMatchObject(reasons);
+        expect(errors[0]!.properties['$exception_message']).not.toContain('does not match');
+      }
     } finally {
+      readSpy.mockRestore();
       resetTelemetryForTesting();
       setAppForTesting(undefined);
       globalThis.fetch = realFetch;

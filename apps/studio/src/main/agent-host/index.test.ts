@@ -6,6 +6,7 @@ import {
   CLAUDE_LOGIN_COMMAND,
   DEFAULT_DEV_PORT,
   foldSessionState,
+  PROVIDER_DEFAULT_MODEL,
   type AgentConnection,
   type AgentConnectionStatus,
   type ClaudeSetupStatus,
@@ -24,7 +25,9 @@ import {
   makeStateRoot,
   makeWorkspaceRoot,
   restoreWorkspaceRoot,
+  until,
 } from '@studio/fixtures';
+import { readComposerDraft, resetComposerDraftsCache, writeComposerDraft } from '../drafts/state.js';
 import { resetOnboardingCache } from '../onboarding/state.js';
 import { resetSettingsCache, setSettingsHarness } from '../settings/state.js';
 import { setRendererSource } from '../tabs/broadcast.js';
@@ -34,7 +37,7 @@ import type { AgentBackend, BackendState, ModelPick } from './backend.js';
 import { createCancelToken } from '../workspace/cancel.js';
 import { awaitStartOutcome, resetSetupSignals } from '../workspace/setup-signals.js';
 import { knownProject, rememberProject, renameProject, resetWorkspaceCache, setProjectHarness } from '../workspace/store.js';
-import type { StudioToolSinks } from './studio-tools.js';
+import { studioToolDefinitions, type StudioToolSinks } from './studio-tools.js';
 import { deriveClaudeConnection, marksSessionsStale } from './claude-connection.js';
 import { DISPOSE_SESSION_LIMIT_MS } from './close-limits.js';
 import { AgentHost, sessionResumable, startModel } from './index.js';
@@ -44,13 +47,14 @@ import { preferenceFor, rememberAllowRules, resetPreferencesCache } from './pref
 import { readTranscript, resetTranscriptCache, writeTranscript } from './transcript.js';
 import { archiveChat, readArchivedChats, resetChatHistoryCache } from './chat-history.js';
 import {
+  rememberAcpSession,
   rememberAppServerThread,
   rememberSession,
   resetSessionsCache,
   storedAppServerThread,
   storedClaudeSession,
 } from './sessions.js';
-import { resetProjectHarnessCache } from './project-harness.js';
+import { prefetchProjectHarness, resetProjectHarnessCache } from './project-harness.js';
 import { gcSweep, readImage, registerImage, resetImagesStore } from '../images/store.js';
 import { noteServerStart, noteServerStop } from '../server/user-stop.js';
 import { initTelemetry, peekQueueForTesting, resetTelemetryForTesting, setAppForTesting } from '../telemetry/index.js';
@@ -560,6 +564,57 @@ describe('AgentHost with two live sessions (ONL-2243)', () => {
     expect(map.get(held)).toBe(a.session);
   });
 
+  async function withInPlaceChat<T>(on: boolean, run: () => Promise<T>): Promise<T> {
+    const saved = process.env['STUDIO_FLAGS'];
+    process.env['STUDIO_FLAGS'] = on ? 'in-place-chat' : '-in-place-chat';
+    try {
+      return await run();
+    } finally {
+      if (saved === undefined) delete process.env['STUDIO_FLAGS'];
+      else process.env['STUDIO_FLAGS'] = saved;
+    }
+  }
+
+  test('a Project shown in place starts a session only with in-place-chat on, and one Onlook made beside it always does (ONL-3462)', async () => {
+    const started = async (on: boolean): Promise<string[]> => {
+      const [inPlace, made] = registerWorkspaces(`in-place-session-${String(on)}`, ['in-place', 'made']) as [string, string];
+      rememberProject({ ...knownProject(inPlace)!, placement: 'in-place' });
+      const opened: string[] = [];
+      const host = new AgentHost(false, new SessionMap(), (cwd) => {
+        opened.push(cwd);
+        return fakeSession(cwd).session;
+      });
+      await withInPlaceChat(on, async () => {
+        await host.command({ type: 'session.start', cwd: inPlace }, inPlace);
+        await host.command({ type: 'session.start', cwd: made }, made);
+      });
+      return opened.map((cwd) => (cwd === inPlace ? 'in-place' : 'made'));
+    };
+
+    expect(await started(false)).toEqual(['made']);
+    expect(await started(true)).toEqual(['in-place', 'made']);
+  });
+
+  test('a session in a Project shown in place is offered no setup, server or new-tab tool, and one Onlook made keeps them (ONL-3462)', async () => {
+    const [inPlace, made] = registerWorkspaces('in-place-tools', ['in-place', 'made']) as [string, string];
+    rememberProject({ ...knownProject(inPlace)!, placement: 'in-place' });
+    const sinks = new Map<string, StudioToolSinks>();
+    const host = new AgentHost(false, new SessionMap(), (cwd, _harness, tools) => {
+      sinks.set(cwd, tools);
+      return fakeSession(cwd).session;
+    });
+
+    await withInPlaceChat(true, async () => {
+      await host.command({ type: 'session.start', cwd: inPlace }, inPlace);
+      await host.command({ type: 'session.start', cwd: made }, made);
+    });
+
+    const withheld = ['get_project_setup', 'server_running', 'create_project_tab'];
+    const offered = (cwd: string): string[] => studioToolDefinitions(sinks.get(cwd)!).map((definition) => definition.name).filter((name) => withheld.includes(name));
+    expect(offered(inPlace)).toEqual([]);
+    expect(offered(made).sort()).toEqual([...withheld].sort());
+  });
+
   test('a tab closing stops that project and no other', async () => {
     const map = new SessionMap();
     const a = fakeSession('/workspaces/a');
@@ -682,6 +737,119 @@ describe('AgentHost with two live sessions (ONL-2243)', () => {
     );
 
     expect(acceptance).toEqual({ accepted: false });
+  });
+});
+
+describe('idle backends retain their conversation', () => {
+  test('preparing a saved session retains its history and unsent draft without sending a prompt', async () => {
+    const [cwd] = registerWorkspaces('idle-prepare', ['project']) as [string];
+    await resetComposerDraftsCache();
+    setProjectHarness(cwd, 'codex');
+    const first = fakeSession(cwd, 'appserver');
+    const history = [row('message.user', cwd, 1, 'saved-user')];
+    for (const event of history) first.push(event);
+    first.session.eventsSince = () => [...first.session.events];
+    const draft = { text: 'An unsent design change', images: [{ id: 'draft-image', mediaType: 'image/png' as const }] };
+    writeComposerDraft(cwd, draft);
+    rememberAppServerThread(cwd, 'saved-prepared-session');
+    writeTranscript(cwd, 'appserver', history);
+    const map = new SessionMap();
+    map.set(first.session);
+    const replacements: ReturnType<typeof fakeSession>[] = [];
+    const host = new AgentHost(false, map, () => {
+      expect(storedAppServerThread(cwd)).toBe('saved-prepared-session');
+      expect(readTranscript(cwd, 'appserver')).toEqual(history);
+      const replacement = fakeSession(cwd, 'appserver');
+      replacements.push(replacement);
+      return replacement.session;
+    }, undefined, undefined, 5);
+    try {
+      await until(async () => first.closed(), Boolean, { what: 'the idle backend to close', limitMs: 2_000, everyMs: 1 });
+      expect(host.snapshot({}, cwd)).toMatchObject({ sessionId: first.session.id, hasUserMessage: true, events: history });
+      expect(host.prepareSession(cwd)).toBeUndefined();
+      host.prepareSession(cwd);
+      await until(async () => replacements[0]?.opened() ?? false, Boolean, { what: 'the prepared backend to open', limitMs: 2_000, everyMs: 1 });
+      expect(replacements).toHaveLength(1);
+      expect(first.prompts).toEqual([]);
+      expect(replacements[0]!.prompts).toEqual([]);
+      expect(storedAppServerThread(cwd)).toBe('saved-prepared-session');
+      expect(readTranscript(cwd, 'appserver')).toEqual(history);
+      expect(readArchivedChats(cwd, 'appserver')).toEqual([]);
+      expect(readComposerDraft(cwd)).toEqual(draft);
+      expect(await host.command({ type: 'prompt', text: draft.text }, cwd)).toEqual({ accepted: true });
+      expect(replacements).toHaveLength(1);
+      expect(replacements[0]!.opens()).toBe(1);
+      expect(replacements[0]!.prompts).toEqual([draft.text]);
+      expect(first.prompts).toEqual([]);
+    } finally { await host.dispose(); await resetComposerDraftsCache(); }
+  });
+
+  test('a prompt during idle close preserves snapshots and resumes the saved session exactly once', async () => {
+    const [cwd] = registerWorkspaces('idle-resume', ['project']) as [string];
+    let finish!: () => void;
+    const closing = new Promise<void>((resolve) => { finish = resolve; });
+    const first = fakeSession(cwd, 'claude', { onClose: () => closing });
+    first.push(row('message.user', cwd, 1));
+    first.session.eventsSince = () => [...first.session.events];
+    const map = new SessionMap();
+    map.set(first.session);
+    rememberSession(cwd, 'saved-idle-session');
+    const replacements: ReturnType<typeof fakeSession>[] = [];
+    const host = new AgentHost(false, map, () => {
+      expect(storedClaudeSession(cwd)).toBe('saved-idle-session');
+      const replacement = fakeSession(cwd);
+      replacements.push(replacement);
+      return replacement.session;
+    }, undefined, undefined, 5);
+    try {
+      await Bun.sleep(20);
+      expect(first.closed()).toBe(true);
+      expect(host.snapshot({}, cwd)).toMatchObject({ sessionId: first.session.id, hasUserMessage: true, events: first.session.events });
+      const prompting = host.command({ type: 'prompt', text: 'Continue the conversation.' }, cwd);
+      await Promise.resolve();
+      expect(replacements).toHaveLength(0);
+      finish();
+      expect(await prompting).toEqual({ accepted: true });
+      expect(replacements).toHaveLength(1);
+      expect(replacements[0]!.prompts).toEqual(['Continue the conversation.']);
+      expect(first.prompts).toEqual([]);
+    } finally { finish(); await host.dispose(); }
+  });
+
+  test('model controls restart an idle backend without a prompt', async () => {
+    const [cwd] = registerWorkspaces('idle-model', ['project']) as [string];
+    const first = fakeSession(cwd);
+    const replacement = fakeSession(cwd);
+    const map = new SessionMap();
+    map.set(first.session);
+    const host = new AgentHost(false, map, () => replacement.session, undefined, undefined, 5);
+    try {
+      await Bun.sleep(20);
+      expect(first.closed()).toBe(true);
+      expect(await host.command({ type: 'session.setModel', model: 'sonnet' }, cwd)).toMatchObject({ accepted: true });
+      expect(replacement.setModelCalls).toEqual(['sonnet']);
+    } finally { await host.dispose(); }
+  });
+
+  test('closing the Project during idle teardown cancels a waiting prompt restart', async () => {
+    const [cwd] = registerWorkspaces('idle-cancel', ['project']) as [string];
+    let finish!: () => void;
+    const closing = new Promise<void>((resolve) => { finish = resolve; });
+    const first = fakeSession(cwd, 'claude', { onClose: () => closing });
+    const map = new SessionMap();
+    map.set(first.session);
+    let starts = 0;
+    const host = new AgentHost(false, map, () => { starts += 1; return fakeSession(cwd).session; }, undefined, undefined, 5);
+    try {
+      await Bun.sleep(20);
+      const prompting = host.command({ type: 'prompt', text: 'Continue.' }, cwd);
+      const releasing = host.releaseWorkspace(cwd);
+      finish();
+      await releasing;
+      expect(await prompting).toEqual({ accepted: false });
+      expect(starts).toBe(0);
+      expect(map.size).toBe(0);
+    } finally { finish(); await host.dispose(); }
   });
 });
 
@@ -844,6 +1012,63 @@ describe('a session writes its own tail, and every close has a limit (ONL-2254)'
     jest.advanceTimersByTime(ms);
   };
 
+  test('a live row pushed with a long restore lands behind every send the restore makes', async () => {
+    const [cwd] = registerWorkspaces('restore-batch', ['project']) as [string];
+    let restoring = false;
+    let backend: ReturnType<typeof fakeSession> | undefined;
+    const sent: Array<{ channel: string; payload: unknown }> = [];
+    const host = new AgentHost(false, new SessionMap(), (path, _harness, _tools, emit) => {
+      backend = fakeSession(path, 'claude', { emit });
+      Object.defineProperty(backend.session, 'isRestoringTranscript', { get: () => restoring });
+      return backend.session;
+    });
+    views.register(9_601, cwd, { send: (channel, payload) => sent.push({ channel, payload }) });
+    try {
+      await host.command({ type: 'session.start', cwd }, cwd);
+      if (backend === undefined) throw new Error('session did not start');
+      sent.length = 0;
+      restoring = true;
+      for (let seq = 1; seq <= 10_000; seq += 1) backend.push(row('message.user', cwd, seq));
+      restoring = false;
+      backend.push(row('message.user', cwd, 10_001));
+      await drain();
+      const events = sent.filter(message => message.channel === 'agent:events' || message.channel === 'agent:event');
+      // A session pushes its first live row in the task that restored the chat, so that row travels in the
+      // restore's own sends: ahead of them it would show above the conversation it continues (ONL-3441).
+      expect([...new Set(events.map(message => message.channel))]).toEqual(['agent:events']);
+      const sends = events.map(message => message.payload as StudioEvent[]);
+      expect(sends.length).toBeGreaterThan(1);
+      expect(Math.max(...sends.map(batch => batch.length))).toBeLessThanOrEqual(1_000);
+      expect(sends.flat().map(event => event.seq)).toEqual(Array.from({ length: 10_001 }, (_, index) => index + 1));
+    } finally { views.unregister(9_601); await host.dispose(); }
+  });
+
+  test('a long restore crosses IPC in ordered sends, none of them the whole chat', async () => {
+    const [cwd] = registerWorkspaces('restore-sends', ['project']) as [string];
+    let restoring = false;
+    let backend: ReturnType<typeof fakeSession> | undefined;
+    const sent: Array<{ channel: string; payload: unknown }> = [];
+    const host = new AgentHost(false, new SessionMap(), (path, _harness, _tools, emit) => {
+      backend = fakeSession(path, 'claude', { emit });
+      Object.defineProperty(backend.session, 'isRestoringTranscript', { get: () => restoring });
+      return backend.session;
+    });
+    views.register(9_602, cwd, { send: (channel, payload) => sent.push({ channel, payload }) });
+    try {
+      await host.command({ type: 'session.start', cwd }, cwd);
+      if (backend === undefined) throw new Error('session did not start');
+      sent.length = 0;
+      restoring = true;
+      for (let seq = 1; seq <= 10_000; seq += 1) backend.push(row('message.user', cwd, seq));
+      restoring = false;
+      await drain();
+      const sends = sent.filter(message => message.channel === 'agent:events').map(message => message.payload as StudioEvent[]);
+      expect(sends.length).toBeGreaterThan(1);
+      expect(Math.max(...sends.map(batch => batch.length))).toBeLessThanOrEqual(1_000);
+      expect(sends.flat().map(event => event.seq)).toEqual(Array.from({ length: 10_000 }, (_, index) => index + 1));
+    } finally { views.unregister(9_602); await host.dispose(); }
+  });
+
   test('quit with three sessions whose close never returns: every closing row persists, and quit costs one limit', async () => {
     const cwds = registerWorkspaces('quit-three', ['a', 'b', 'c']);
     const map = new SessionMap();
@@ -968,6 +1193,7 @@ describe('a session writes its own tail, and every close has a limit (ONL-2254)'
     });
     await host.command({ type: 'session.start', cwd: live }, live);
     await host.command({ type: 'session.start', cwd: closingCwd }, closingCwd);
+    await prefetchProjectHarness(starting);
     const release = host.releaseWorkspace(closingCwd);
     const start = host.command({ type: 'session.start', cwd: starting }, starting);
 
@@ -1120,11 +1346,11 @@ describe("the session's server_running report reaches the setup machine (ONL-217
 
     const declined = { kind: 'not-placed', reason: 'no canvas in this test' } as const;
     const named = awaitStartOutcome(cwd, createCancelToken(), async () => declined);
-    expect(await sinks.onServerRunning(4321, undefined)).toEqual({ frame: declined });
+    expect(await sinks.onServerRunning!(4321, undefined)).toEqual({ frame: declined });
     expect(await named).toEqual({ kind: 'reported', port: 4321, frame: declined });
 
     const unnamed = awaitStartOutcome(cwd, createCancelToken(), async () => declined);
-    await sinks.onServerRunning(undefined, undefined);
+    await sinks.onServerRunning!(undefined, undefined);
     expect(await unnamed).toEqual({ kind: 'reported', port: DEFAULT_DEV_PORT, frame: declined });
   });
 
@@ -1150,7 +1376,7 @@ describe("the session's server_running report reaches the setup machine (ONL-217
       return { kind: 'not-placed', reason: 'released' };
     });
     let answered = false;
-    const ack = sinks.onServerRunning(4321, undefined);
+    const ack = sinks.onServerRunning!(4321, undefined);
     void Promise.resolve(ack).then(() => {
       answered = true;
     });
@@ -1159,7 +1385,7 @@ describe("the session's server_running report reaches the setup machine (ONL-217
     release();
     expect(await ack).toEqual({ frame: { kind: 'not-placed', reason: 'released' } });
 
-    expect(await sinks.onServerRunning(4321, undefined)).toEqual({ frame: { kind: 'no-setup' } });
+    expect(await sinks.onServerRunning!(4321, undefined)).toEqual({ frame: { kind: 'no-setup' } });
   });
 });
 
@@ -1288,6 +1514,79 @@ describe('AgentHost and the Claude machine (ONL-2186)', () => {
   });
 
   const connection = (host: AgentHost) => host.snapshot({}, undefined).connection;
+
+  test('a first-run connection read does not start Claude before a choice', async () => {
+    process.env['STUDIO_FIRST_RUN'] = '1';
+    const host = new AgentHost(false);
+    expect((await host.probe()).status).toBe('unknown');
+    await host.dispose();
+  });
+
+  test("a restored Project's own read does not start Claude before the launch reaches the product", async () => {
+    process.env['STUDIO_FIRST_RUN'] = '1';
+    process.env['STUDIO_HARNESS'] = 'claude';
+    // No pinned verdict: the injected connection check is then the only thing that can answer.
+    delete process.env['STUDIO_AGENT_PROBE'];
+    let probes = 0;
+    const host = new AgentHost(false, new SessionMap(), undefined, undefined, async () => {
+      probes += 1;
+      return { status: 'ok' };
+    });
+    const project = mkdtempSync(join(tmpdir(), 'studio-restored-project-'));
+    workspaceDirs.push(project);
+
+    expect((await host.probe({}, project)).status).toBe('unknown');
+    expect((await host.probe({ fresh: true }, project)).status).toBe('unknown');
+
+    expect(probes).toBe(0);
+    await host.dispose();
+  });
+
+  test('quit cancels the owned probe and ignores its late result', async () => {
+    process.env['STUDIO_HARNESS'] = 'claude';
+    const pending = Promise.withResolvers<AgentConnection>();
+    let signal: AbortSignal | undefined;
+    const host = new AgentHost(false, new SessionMap(), undefined, undefined, (ownedSignal) => {
+      signal = ownedSignal;
+      return pending.promise;
+    });
+    const probing = host.probe({ fresh: true });
+    await Promise.resolve();
+    expect(signal?.aborted).toBe(false);
+    await host.dispose();
+    expect(signal?.aborted).toBe(true);
+    pending.resolve({ status: 'ok' });
+    await probing;
+    expect(connection(host).status).toBe('unknown');
+    expect((await host.probe({ fresh: true })).status).toBe('unknown');
+    await host.noteHarnessDefaultChanged();
+    expect((await host.probe({ fresh: true })).status).toBe('unknown');
+  });
+
+  test('a superseded probe cannot publish or clear its replacement', async () => {
+    process.env['STUDIO_HARNESS'] = 'claude';
+    const first = Promise.withResolvers<AgentConnection>();
+    const second = Promise.withResolvers<AgentConnection>();
+    const signals: AbortSignal[] = [];
+    const host = new AgentHost(false, new SessionMap(), undefined, undefined, (signal) => {
+      signals.push(signal);
+      return signals.length === 1 ? first.promise : second.promise;
+    });
+    const stale = host.probe({ fresh: true });
+    await Promise.resolve();
+    const replacement = host.noteHarnessDefaultChanged();
+    await Promise.resolve();
+    expect(signals[0]?.aborted).toBe(true);
+    first.resolve({ status: 'error' });
+    await stale;
+    expect(connection(host).status).toBe('unknown');
+    const joined = host.probe();
+    expect(signals).toHaveLength(2);
+    second.resolve({ status: 'ok' });
+    await Promise.all([replacement, joined]);
+    expect(connection(host).status).toBe('ok');
+    await host.dispose();
+  });
 
   async function probed(probe: AgentConnectionStatus, map = new SessionMap()): Promise<AgentHost> {
     process.env['STUDIO_AGENT_PROBE'] = probe;
@@ -1727,7 +2026,7 @@ describe('a view that returns to a project whose session is still live (ONL-2456
       baseBranch: 'main',
     };
     live.push({ ...base, type: 'session.welcome', eventId: 'w', seq: 1, workspace: names });
-    live.push({ ...base, type: 'session.settings', eventId: 's', seq: 2, models, model: 'opus' });
+    live.push({ ...base, type: 'session.settings', eventId: 's', seq: 2, models, modelSelection: { kind: 'picked', model: 'opus' } });
     live.session.eventsSince = (sinceSeq = 0) => live.session.events.filter((event) => event.seq > sinceSeq);
     const map = new SessionMap();
     map.set(live.session);
@@ -2455,7 +2754,7 @@ describe('a codex credential the API refuses (ONL-2114)', () => {
 });
 
 describe("a stored 'default' is no model choice (ONL-2075)", () => {
-  test('it starts the session on no model, which is DEFAULT_MODEL, while a real choice still wins', () => {
+  test('it starts without a model pick while a deliberate choice still wins', () => {
     expect(startModel(undefined, 'default')).toBeUndefined();
     expect(startModel('default', 'sonnet')).toBeUndefined();
     expect(startModel(undefined, 'sonnet')).toBe('sonnet');
@@ -2614,7 +2913,7 @@ describe('a new chat keeps the conversation and starts fresh (ONL-2198)', () => 
     await agent.command({ type: 'session.start', cwd }, cwd);
     made[0]?.push(imageRow(cwd, registered.image.id));
     await agent.command({ type: 'session.newChat' }, cwd);
-    gcSweep();
+    await gcSweep();
 
     expect(readImage(registered.image.id)).not.toBeNull();
   });
@@ -2949,6 +3248,38 @@ describe("a composer pick is the project's stored choice (ONL-2541)", () => {
     expect(preferenceFor('/workspaces/a', 'claude')).toStrictEqual({ model: 'sonnet', effort: 'high' });
   });
 
+  test.each(['claude', 'appserver'] as const)('returning %s to automatic removes the saved pick rather than saving its resolution', async (harness) => {
+    process.env['STUDIO_STATE_ROOT'] = makeStateRoot({ name: `agent-host-automatic-${harness}` });
+    resetPreferencesCache();
+    const map = new SessionMap();
+    const current = fakeSession('/workspaces/a', harness);
+    map.set(current.session);
+    const host = new AgentHost(false, map);
+    expect(await host.command({ type: 'session.setModel', model: 'chosen-model' }, '/workspaces/a')).toEqual({ accepted: true });
+    await host.command({ type: 'session.setEffort', effort: 'high' }, '/workspaces/a');
+    current.push({ sessionId: current.session.id, cwd: '/workspaces/a', eventId: 'resolved-default', seq: 1, ts: 1, type: 'session.settings', modelSelection: { kind: 'default', resolved: 'runtime-default' } });
+    expect(await host.command({ type: 'session.setModel', model: PROVIDER_DEFAULT_MODEL }, '/workspaces/a')).toEqual({ accepted: true });
+    resetPreferencesCache();
+    expect(preferenceFor('/workspaces/a', harness)).toEqual({ effort: 'high' });
+    expect(current.setModelCalls).toEqual(['chosen-model', PROVIDER_DEFAULT_MODEL]);
+  });
+
+  test.each(['claude', 'appserver'] as const)('a refused %s change preserves the last successfully stored model', async (harness) => {
+    process.env['STUDIO_STATE_ROOT'] = makeStateRoot({ name: `agent-host-refused-reset-${harness}` });
+    resetPreferencesCache();
+    const map = new SessionMap();
+    const options: { modelPick: ModelPick } = { modelPick: { accepted: true } };
+    const current = fakeSession('/workspaces/a', harness, options);
+    map.set(current.session);
+    const host = new AgentHost(false, map);
+    expect(await host.command({ type: 'session.setModel', model: 'successful-pick' }, '/workspaces/a')).toEqual({ accepted: true });
+    options.modelPick = { accepted: false };
+    expect(await host.command({ type: 'session.setModel', model: PROVIDER_DEFAULT_MODEL }, '/workspaces/a')).toEqual({ accepted: false });
+    resetPreferencesCache();
+    expect(preferenceFor('/workspaces/a', harness)).toEqual({ model: 'successful-pick' });
+    expect(current.setModelCalls).toEqual(['successful-pick', PROVIDER_DEFAULT_MODEL]);
+  });
+
   test('a pick the session refuses is not stored, and the answer names why (ONL-2542)', async () => {
     process.env['STUDIO_STATE_ROOT'] = makeStateRoot({ name: 'agent-host-refused-pick' });
     resetPreferencesCache();
@@ -3120,6 +3451,14 @@ describe('each Project keeps the runtime that answered it (ONL-2914)', () => {
     expect(await sessionResumable(cwd)).toBe(true);
   });
 
+  test('cooling asks an OpenCode Project about its stored ACP session', async () => {
+    const [cwd] = projects('cooling-acp', ['a']) as [string];
+    setProjectHarness(cwd, 'opencode');
+    expect(await sessionResumable(cwd)).toBe(false);
+    rememberAcpSession(cwd, 'acp-session-1');
+    expect(await sessionResumable(cwd)).toBe(true);
+  });
+
   test('starting a Project on ChatGPT leaves its Claude transcript alone', async () => {
     const [cwd] = projects('claude-kept', ['a']) as [string];
     writeTranscript(cwd, 'claude', [answerRow(cwd)]);
@@ -3128,6 +3467,44 @@ describe('each Project keeps the runtime that answered it (ONL-2914)', () => {
     await h.host.command({ type: 'session.start', cwd }, cwd);
     expect(h.picks).toEqual(['appserver']);
     expect(readTranscript(cwd, 'claude').map((event) => event.type)).toEqual(['text.start']);
+  });
+
+  describe('a Project shown in place runs only Claude, which Onlook can gate (ONL-3462)', () => {
+    async function withInPlaceChat<T>(run: () => Promise<T>): Promise<T> {
+      const savedFlags = process.env['STUDIO_FLAGS'];
+      process.env['STUDIO_FLAGS'] = 'in-place-chat';
+      try {
+        return await run();
+      } finally {
+        if (savedFlags === undefined) delete process.env['STUDIO_FLAGS'];
+        else process.env['STUDIO_FLAGS'] = savedFlags;
+      }
+    }
+
+    test('starts Claude there whatever the default or its saved agent, and a Project Onlook made keeps Codex', async () => {
+      const [inPlace, made] = projects('in-place-claude', ['in-place', 'made']) as [string, string];
+      rememberProject({ ...knownProject(inPlace)!, placement: 'in-place' });
+      setSettingsHarness('codex');
+      setProjectHarness(inPlace, 'codex');
+      const h = host();
+      await withInPlaceChat(async () => {
+        await h.host.command({ type: 'session.start', cwd: inPlace }, inPlace);
+        await h.host.command({ type: 'session.start', cwd: made }, made);
+      });
+      expect(h.picks).toEqual(['claude', 'appserver']);
+    });
+
+    test('refuses a switch to Codex there and keeps the Claude chat running', async () => {
+      const [inPlace] = projects('in-place-switch', ['in-place']) as [string];
+      rememberProject({ ...knownProject(inPlace)!, placement: 'in-place' });
+      const h = host();
+      await withInPlaceChat(async () => {
+        await h.host.command({ type: 'session.start', cwd: inPlace }, inPlace);
+        expect(await h.host.command({ type: 'session.switchHarness', harness: 'codex', entry: 'menu' }, inPlace)).toEqual({ accepted: false });
+      });
+      expect(h.picks).toEqual(['claude']);
+      expect(h.live(inPlace)?.harness).toBe('claude');
+    });
   });
 
   describe('switching one Project to the other agent (ONL-2903)', () => {

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { useReactFlow, useStore as useFlowStore, type NodeProps } from '@xyflow/react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useStore as useFlowStore, type NodeProps } from '@xyflow/react';
 import { Center } from '@astryxdesign/core/Center';
 import { Text } from '@astryxdesign/core/Text';
 
@@ -15,7 +15,6 @@ import {
   type ImageFlowNode,
 } from '../model.js';
 import { NodeResizeHandles } from '../NodeResizeHandles.jsx';
-import { windowViewRect } from '../placement.js';
 import { drawnImageBox, isLoneSelectedNode, useCanvasStore } from '../store.js';
 
 /** Selection's own emphasis weight. */
@@ -120,23 +119,27 @@ export function imageReadState(
 
 /** Memoized per id by the app's one image cache; an id that changes shows the reserved box again, never the previous pixels. */
 function useImageRead(imageId: string): { state: ImageReadState; url?: string } {
-  // Seeded, or a remount's first render is an empty box on a picture already in hand (ONL-2488).
-  const [read, setRead] = useState<{ id: string; url: string | null } | null>(() => {
-    const held = peekImage({ id: imageId });
-    return held === undefined ? null : { id: imageId, url: held };
-  });
+  type Read =
+    | { phase: 'loading' }
+    | { phase: 'ready'; id: string; url: string | null; version: number };
+  const version = useSyncExternalStore(resolveImage.subscribe, resolveImage.version);
+  const [read, setRead] = useState<Read>({ phase: 'loading' });
+  const held = peekImage({ id: imageId });
 
   useEffect(() => {
     let isLive = true;
+    const release = resolveImage.retain({ id: imageId });
     void resolveImage({ id: imageId }).then((url) => {
-      if (isLive) setRead({ id: imageId, url });
+      if (isLive && resolveImage.version() === version) setRead({ phase: 'ready', id: imageId, url, version });
     });
     return () => {
       isLive = false;
+      release();
     };
-  }, [imageId]);
+  }, [imageId, version]);
 
-  return imageReadState(imageId, read);
+  if (held !== undefined) return imageReadState(imageId, { id: imageId, url: held });
+  return imageReadState(imageId, read.phase === 'ready' && read.version === version ? read : null);
 }
 
 export function ImageNode({
@@ -149,7 +152,6 @@ export function ImageNode({
   const zoom = useFlowStore((state) => state.transform[2]);
   const isHovered = useCanvasStore((state) => state.hoveredNodeId === id);
   const isArmed = useCanvasStore((state) => isLoneSelectedNode(state, id));
-  const { screenToFlowPosition } = useReactFlow();
   const read = useImageRead(data.imageId);
   // Bounds from the settled size: from the live box they ratchet mid-gesture, and they rebind the control's drag.
   const settledWidth = useCanvasStore((state) => state.doc?.nodes[id]?.width);
@@ -165,7 +167,6 @@ export function ImageNode({
   return (
     <CanvasNodeMenu
       nodeId={id}
-      readViewRect={() => windowViewRect(screenToFlowPosition, window)}
       readZoom={() => zoom}
     >
       {/* Sized in px: Astryx's right-click wrapper hugs its content, so a `height: 100%` child collapses inside it. */}

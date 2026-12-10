@@ -1,9 +1,48 @@
 import { describe, expect, it } from 'bun:test';
 import type { PanelsState } from '@studio/events';
 import { REGION } from '../layout.js';
-import { cameraFollowingCover, restingFitOptions, type Camera } from './camera.js';
+import { cameraFollowingCover, cameraRevealingNode, restingFitOptions, type Camera } from './camera.js';
+import { pageOpenCamera } from './mountFit.js';
 
 const PANELS: PanelsState = { sidebar: 260, end: 300, code: 640 };
+
+describe('panning to a newly duplicated frame', () => {
+  const pane = { width: 1280, height: 900 };
+  const cover = { start: 300, end: 300 };
+
+  it('pans only as far as needed past the chat panel without changing zoom', () => {
+    expect(cameraRevealingNode({ x: 0, y: 0, zoom: 1 },
+      { x: 900, y: 200, width: 200, height: 300 }, pane, cover))
+      .toEqual({ x: -168, y: 0, zoom: 1 });
+  });
+
+  it('leaves a fully visible frame and the current camera alone', () => {
+    const camera = { x: 0, y: 0, zoom: 1 };
+    expect(cameraRevealingNode(camera, { x: 400, y: 200, width: 200, height: 300 }, pane, cover)).toEqual(camera);
+  });
+
+  it('reveals a duplicated frame above the toolbar without changing its zoom', () => {
+    const node = { x: 400, y: 700, width: 200, height: 100 };
+    const camera = cameraRevealingNode({ x: 0, y: 0, zoom: 1 }, node, pane, cover);
+    expect(camera.zoom).toBe(1);
+    expect(camera.y + node.y + node.height).toBeLessThanOrEqual(pane.height - REGION.canvasToolbar - 48);
+  });
+
+  it('reveals a second large copy and an offscreen frame at 4x without zooming out', () => {
+    for (const zoom of [1, 4]) {
+      const camera = cameraRevealingNode({ x: 0, y: 0, zoom },
+        { x: 3000, y: 0, width: 1400, height: 900 }, pane, cover);
+      expect(camera.zoom).toBe(zoom);
+      expect(camera.x + 3000 * zoom).toBe(348);
+      expect(camera.x + 4400 * zoom).toBeGreaterThan(pane.width - cover.end);
+    }
+  });
+
+  it('does not move a camera whose oversized frame already fills the visible pane', () => {
+    const camera = { x: -1000, y: -1000, zoom: 4 };
+    expect(cameraRevealingNode(camera, { x: 0, y: 0, width: 1400, height: 900 }, pane, cover)).toEqual(camera);
+  });
+});
 
 const inset = (side: 'left' | 'right', view: 'designs' | 'code'): number =>
   Number.parseFloat(restingFitOptions({ view, panels: PANELS }).padding[side]);
@@ -13,6 +52,20 @@ const clearance = (side: 'left' | 'right', view: 'designs' | 'code'): number =>
   inset(side, view) - (side === 'left' ? PANELS[view === 'code' ? 'code' : 'sidebar'] : PANELS.end);
 
 describe('where a resting fit leaves a frame', () => {
+  it('fits a Mobile Frame above the floating toolbar at different window heights', () => {
+    for (const height of [720, 800, 864, 1000]) {
+      const options = restingFitOptions({ view: 'designs', panels: PANELS });
+      const camera = pageOpenCamera({
+        boxes: [{ x: 0, y: 0, width: 390, height: 844 }],
+        viewport: { width: 1280, height },
+        zoom: { min: 0.1, max: options.maxZoom },
+        padding: options.padding,
+      });
+      expect(camera).not.toBeNull();
+      expect(camera!.y + 844 * camera!.zoom).toBeLessThanOrEqual(height - REGION.canvasToolbar);
+    }
+  });
+
   it('keeps a rail of extra clearance on the left, where the right side has none', () => {
     expect(clearance('left', 'designs') - clearance('right', 'designs')).toBe(REGION.rail);
     expect(clearance('left', 'code') - clearance('right', 'code')).toBe(REGION.rail);

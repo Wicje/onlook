@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import type { EvaluateResult } from '@studio/events';
 import type { GuestImageResult, ThumbnailGuestDeps } from './cdp.js';
-import { captureFrame, captureFrameForThumbnail, evaluateInFrame, type OffPage } from './gate.js';
+import { captureFrame, captureFrameForThumbnail, evaluateInFrame, readFrame, type OffPage } from './gate.js';
 import type { FrameMirrorReader } from './mirror.js';
 
 it('admits only its own artifact URL and forwards the document-owned identity to both guest tools', async () => {
@@ -39,6 +39,25 @@ const mirrorWith = (currentUrl: string, webContentsId?: number): FrameMirrorRead
 });
 
 const emptyMirror: FrameMirrorReader = { read: () => [], peek: () => undefined };
+
+it('admits setup scripts through the script gate and forwards setup and cancellation together', async () => {
+  const turn = new AbortController();
+  let calls = 0;
+  const runCapture = async (request: { setupScript?: string; signal?: AbortSignal }) => {
+    calls += 1;
+    expect(request.setupScript).toBe('scrollTo(0, 800)');
+    expect(request.signal).toBe(turn.signal);
+    return { ok: true as const, pngBase64: 'QUJD' };
+  };
+  for (const currentUrl of ['file:///page.html', 'studio-artifact://another/page.html']) {
+    const result = await captureFrame({ mirror: mirrorWith(currentUrl, 7), docId: 'doc', frameId: 'frame', setupScript: 'scrollTo(0, 800)', run: runCapture });
+    expect(result.ok).toBe(false);
+  }
+  expect(calls).toBe(0);
+  const result = await captureFrame({ mirror: mirrorWith('http://localhost:3000', 7), docId: 'doc', frameId: 'frame', setupScript: 'scrollTo(0, 800)', signal: turn.signal, run: runCapture });
+  expect(result.ok).toBe(true);
+  expect(calls).toBe(1);
+});
 
 const noRead = (mirror: FrameMirrorReader): FrameMirrorReader => ({
   peek: mirror.peek,
@@ -128,6 +147,14 @@ describe('the origin gate', () => {
 
 describe('a frame whose page the canvas is not showing', () => {
   const elsewhere: OffPage = { name: 'Settings' };
+
+  it('explains why live reads cannot use the fresh screenshot instance', async () => {
+    const result = await readFrame({ mirror: emptyMirror, docId: 'doc', frameId: 'frame-a', offPage: elsewhere, run: async () => { throw new Error('must not read'); } });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('expected a refusal');
+    expect(result.reason).toContain('Live reads, evaluation and setup scripts are unavailable off-page');
+    expect(result.reason).toContain('capture_frame without setup_script');
+  });
 
   it('refuses a capture by naming the page, not by doubting the frame exists', async () => {
     const { ok, ran, reason } = await capture(mirrorWith('http://localhost:3000/', 7), elsewhere);

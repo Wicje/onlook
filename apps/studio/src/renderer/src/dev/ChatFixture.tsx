@@ -80,6 +80,7 @@ export const CHAT_FIXTURE_STRINGS: ChatStrings = {
     force_push: 'This rewrites history on the remote branch. Commits only on the remote will be lost.',
     branch_delete: 'This deletes a branch. Work only on that branch will be lost.',
     hard_reset: 'This throws away commits and any uncommitted changes in the working copy.',
+    discard_or_switch: 'This can discard changes or switch branches in your own folder, where another agent may be working too.',
   },
   imageAttachmentLabel: 'Image',
   imageAlt: 'Image in the conversation',
@@ -99,7 +100,7 @@ export const CHAT_FIXTURE_STRINGS: ChatStrings = {
   toolRows: {
     failedSuffix: ' — failed',
     canceledSuffix: ' — stopped',
-    commandCount: '{count} commands',
+    commandCount: '{count} commands', stepsDone: 'Ran {count} steps', stepsFailed: 'Ran {count} steps, {failed} failed', stepsRunningFailed: 'Running {count} steps, {failed} failed',
     commandsVerb: { running: 'Running {target}', done: 'Ran {target}' },
     overflow: '+{count} more',
     lineCount: '{count} lines',
@@ -136,6 +137,7 @@ export const CHAT_FIXTURE_STRINGS: ChatStrings = {
   errorRetryAction: 'Retry',
   noticeStopAndResend: 'Stop and send again',
   delivery: {
+    steering: 'Queued',
     waiting: 'Waiting on the question above',
     refused: 'Refused',
     discarded: 'Not sent, stopped',
@@ -158,6 +160,7 @@ export const CHAT_FIXTURE_STRINGS: ChatStrings = {
   responseDuration: '{seconds}s',
   responseDurationLong: '{minutes}m {seconds}s',
   turnWaiting: 'Waiting on you',
+  turnCompacting: 'Claude is preparing this conversation…',
   turnWaitingSkip: 'Waiting on you ({skip})',
   turnSkip: 'skip',
   responseTokens: '{count} tokens',
@@ -560,6 +563,7 @@ const state = (
   items,
   touchedFiles: [],
   awaitingApproval: [],
+  modelSelection: { kind: 'default' },
   // No SDK behind this fixture, so nothing can answer `supportedModels()`.
   // Empty is the honest value and renders the pickers disabled.
   models: [],

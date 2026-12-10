@@ -1,12 +1,18 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, jest, mock } from 'bun:test';
 import { IPC_SEND } from '@studio/events';
-import { fromMainFrame, fromSubframe, seatedTabs } from './test-support.js';
-import { COVER_GROUND_MS, COVER_HOLD_MS, PRESENT_CAPTURE_DELAY_MS } from './presentation.js';
+import { fromMainFrame, fromSubframe, reportPresented, seatedTabs } from './test-support.js';
 import { TAB_FIRST_PAINT_TIMEOUT_MS, TAB_PRESENT_DEADLINE_MS } from './paint.js';
 import { awaitsFirstPaint, isWatched, type FirstPaintPhase } from './presentation-machine.js';
 import { PREWARM_GAP_MS, PREWARM_READY_TIMEOUT_MS } from './prewarm.js';
 import { ClosedTabs } from './reopen.js';
+import { frameFor } from './view-frame.js';
+import type { WebContentsView } from 'electron';
+
+/** The delays the cover used to wait out. No product timer holds them any more (ONL-3528). */
+const FORMER_COVER_HOLD_MS = 50;
+const FORMER_COVER_GROUND_MS = 1_000;
+const FORMER_CAPTURE_DELAY_MS = 150;
 
 function hostShowingHome() {
   jest.useFakeTimers();
@@ -31,7 +37,7 @@ function hostShowingHome() {
     spare: { take: mock(() => undefined), schedule: mock(), arm: mock() },
     newView: mock(() => view), observeHealth: mock(), layout: mock(), attach: mock(),
     destroyView: mock(), isAtProjectLimit: () => false, startCreate: mock(),
-    slots: { forget: mock(), forTab: () => ({ showFolder: true }) },
+    slots: { adopt: mock(), freeze: mock(), resume: mock(), rekey: mock(), forget: mock(), forTab: () => ({ showFolder: true }) },
     cooling: { forget: mock(), touch: mock(), start: mock() },
     purposeOf: () => 'project', hasReachedProduct: () => true,
     raiseChrome: mock(), broadcastTabs: mock(), persistWindows: mock(),
@@ -40,20 +46,22 @@ function hostShowingHome() {
   return { host, home, view, contents, pushSlots, paint: async (empty = false) => {
     paint({ isEmpty: () => empty });
     await Promise.resolve();
-  }, nextFrame: () => { frame = new Promise(resolve => { paint = resolve; }); } };
+    if (!empty) reportPresented(contents);
+  }, currentAnswer: () => paint, nextFrame: () => { frame = new Promise(resolve => { paint = resolve; }); } };
 }
 
 afterEach(() => jest.useRealTimers());
 
 describe('a project created from the tab strip reaches the screen (ONL-3121)', () => {
-  it('shows its own loading ground at the press before readiness or capture resolves (ONL-3153)', () => {
+  it('prepares a first visit underneath the previous screen until it paints', () => {
     const { host, home, view, contents, pushSlots } = hostShowingHome();
     const id = host.open('/fixture/source', 'plus');
 
-    expect(host.visibleId).toBe(id);
+    expect(host.activeId).toBe(id);
+    expect(host.visibleId).toBe(home.id);
     expect(view.setVisible).toHaveBeenLastCalledWith(true);
-    expect(home.view.setVisible).toHaveBeenLastCalledWith(false);
-    expect(pushSlots).toHaveBeenLastCalledWith({ tabId: id, slots: { showFolder: true } });
+    expect(home.view.setVisible).not.toHaveBeenCalledWith(false);
+    expect(pushSlots).not.toHaveBeenCalledWith({ tabId: id, slots: { showFolder: true } });
     expect(contents.capturePage).not.toHaveBeenCalled();
     host.window.emit('closed');
   });
@@ -63,7 +71,7 @@ describe('a project created from the tab strip reaches the screen (ONL-3121)', (
     const { host, home, contents, pushSlots } = pending;
     const id = host.open('/fixture/source', 'plus');
     expect(host.activeId).toBe(id);
-    expect(host.visibleId).toBe(id);
+    expect(host.visibleId).toBe(home.id);
     contents.ipc.emit(IPC_SEND.uiReady, fromMainFrame(contents));
     await pending.paint(true);
     pending.nextFrame();
@@ -72,7 +80,7 @@ describe('a project created from the tab strip reaches the screen (ONL-3121)', (
     host.activate(id);
     expect(contents.capturePage).toHaveBeenCalledTimes(captures + 1);
     await pending.paint();
-    contents.ipc.emit(IPC_SEND.tabPresented, fromMainFrame(contents));
+    reportPresented(contents);
 
     expect(host.visibleId).toBe(id);
     expect(pending.view.setVisible).toHaveBeenLastCalledWith(true);
@@ -81,24 +89,36 @@ describe('a project created from the tab strip reaches the screen (ONL-3121)', (
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it('stays on its own ground without waiting for the deadline when its first frame never arrives', () => {
+  it('keeps the previous screen until the deadline, then shows the new project and reports it only at its own timeout', () => {
     const pending = hostShowingHome();
     const { host, home } = pending;
     const id = host.open('/fixture/source', 'plus');
-    expect(host.visibleId).toBe(id);
+    expect(host.activeId).toBe(id);
+    expect(host.visibleId).toBe(home.id);
 
-    jest.advanceTimersByTime(TAB_PRESENT_DEADLINE_MS);
+    jest.advanceTimersByTime(TAB_PRESENT_DEADLINE_MS - 1);
+
+    expect(host.visibleId).toBe(home.id);
+    expect(host.tabs.get(id)?.health).toBeUndefined();
+    expect(home.view.setVisible).not.toHaveBeenCalledWith(false);
+
+    jest.advanceTimersByTime(1);
 
     expect(host.visibleId).toBe(id);
+    expect(host.tabs.get(id)?.health).toBeUndefined();
     expect(pending.view.setVisible).toHaveBeenLastCalledWith(true);
     expect(home.view.setVisible).toHaveBeenLastCalledWith(false);
+
+    jest.advanceTimersByTime(TAB_FIRST_PAINT_TIMEOUT_MS);
+
+    expect(host.tabs.get(id)?.health).toBe('failed');
     host.window.emit('closed');
   });
 });
 
-describe('restored projects present without a paint dependency (ONL-3153)', () => {
+describe('restored projects keep the previous screen until their first paint', () => {
   for (const useSpare of [false, true]) {
-    it(`attaches and shows a cold project before readiness, spare=${String(useSpare)}`, async () => {
+    it(`prepares a cold project below the previous screen, spare=${String(useSpare)}`, async () => {
       const pending = hostShowingHome();
       const { host, home, view, contents } = pending;
       const cold = { id: 'restored', workspacePath: '/fixture/restored', isWorking: false };
@@ -113,11 +133,14 @@ describe('restored projects present without a paint dependency (ONL-3153)', () =
 
       const selectedId = useSpare ? 'spare' : cold.id;
       expect(host.activeId).toBe(selectedId);
-      expect(host.visibleId).toBe(selectedId);
-      expect(host.attach).toHaveBeenCalledWith(view);
-      expect(home.view.setVisible).toHaveBeenLastCalledWith(false);
+      expect(host.visibleId).toBe(home.id);
+      expect(host.attach).toHaveBeenCalledWith(view, 0);
+      expect(home.view.setVisible).not.toHaveBeenCalledWith(false);
       contents.ipc.emit(IPC_SEND.uiReady, fromMainFrame(contents));
-      await Promise.resolve();
+      for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+      expect(host.visibleId).toBe(home.id);
+      reportPresented(contents);
+      expect(host.visibleId).toBe(selectedId);
       expect(host.tabs.get(selectedId)?.firstPaint).toBeUndefined();
       expect(jest.getTimerCount()).toBe(0);
       host.window.emit('closed');
@@ -126,6 +149,53 @@ describe('restored projects present without a paint dependency (ONL-3153)', () =
 });
 
 describe('a launch warms the tabs it restored cold (ONL-3153)', () => {
+  it('keeps the original background turn deadline when resized captures never answer', () => {
+    const pending = hostShowingHome();
+    const { host, contents } = pending;
+    for (const id of ['restored-a', 'restored-b']) {
+      host.tabs.set(id, { id, workspacePath: `/fixture/${id}`, isWorking: false });
+      host.order.push(id);
+    }
+    host.armSpare();
+    jest.advanceTimersByTime(PREWARM_GAP_MS);
+    contents.ipc.emit(IPC_SEND.uiReady, fromMainFrame(contents));
+    jest.advanceTimersByTime(5_000);
+    pending.nextFrame();
+    host.pieces.presentation.viewsResized();
+    expect(contents.capturePage).toHaveBeenCalledTimes(2);
+    jest.advanceTimersByTime(PREWARM_READY_TIMEOUT_MS - 5_000 + PREWARM_GAP_MS - 1);
+    expect(host.newView).toHaveBeenCalledTimes(1);
+    expect(host.tabs.get('restored-a')?.health).toBeUndefined();
+    jest.advanceTimersByTime(1);
+    expect(host.newView).toHaveBeenCalledTimes(2);
+    expect(host.visibleId).toBe('home');
+    expect(host.tabs.get('restored-a')?.health).toBeUndefined();
+    host.window.emit('closed');
+  });
+
+  it('requests a fresh background frame on resize and rejects the old-size answer', async () => {
+    const pending = hostShowingHome();
+    const { host, contents, view } = pending;
+    host.tabs.set('restored', { id: 'restored', workspacePath: '/fixture/restored', isWorking: false });
+    host.order.push('restored');
+    host.armSpare();
+    jest.advanceTimersByTime(PREWARM_GAP_MS);
+    contents.ipc.emit(IPC_SEND.uiReady, fromMainFrame(contents));
+    const oldAnswer = pending.currentAnswer();
+    const first = contents.capturePage.mock.results[0]?.value;
+    pending.nextFrame();
+    host.pieces.presentation.viewsResized();
+    expect(contents.capturePage).toHaveBeenCalledTimes(2);
+    expect(contents.capturePage.mock.results[1]?.value).not.toBe(first);
+    oldAnswer({ isEmpty: () => false });
+    await Promise.resolve();
+    expect(frameFor(view as unknown as WebContentsView).drawable).toBe(false);
+    await pending.paint();
+    expect(frameFor(view as unknown as WebContentsView).drawable).toBe(true);
+    expect(host.visibleId).toBe('home');
+    host.window.emit('closed');
+  });
+
   it('builds a renderer in the background, off screen, without taking the spare', () => {
     const { host, home, view, contents } = hostShowingHome();
     const cold: { id: string; workspacePath: string; isWorking: boolean; view?: unknown; warming?: { phase: string } } = { id: 'restored', workspacePath: '/fixture/restored', isWorking: false };
@@ -136,7 +206,7 @@ describe('a launch warms the tabs it restored cold (ONL-3153)', () => {
     jest.advanceTimersByTime(PREWARM_GAP_MS);
 
     expect(cold.view).toBe(view);
-    expect(cold.warming?.phase).toBe('loading');
+    expect(frameFor(view as unknown as WebContentsView).ready).toBe(false);
     expect(host.visibleId).toBe(home.id);
     expect(view.setVisible).toHaveBeenLastCalledWith(false);
     expect(host.spare.take).not.toHaveBeenCalled();
@@ -246,9 +316,9 @@ describe('a launch warms the tabs it restored cold (ONL-3153)', () => {
     host.activate(cold.id);
 
     // Nothing is drawn yet, so two frames would uncover an empty view — the surface that was rejected.
-    jest.advanceTimersByTime(COVER_HOLD_MS);
+    jest.advanceTimersByTime(FORMER_COVER_HOLD_MS);
     expect(host.visibleId).toBe('home');
-    jest.advanceTimersByTime(PRESENT_CAPTURE_DELAY_MS);
+    jest.advanceTimersByTime(FORMER_CAPTURE_DELAY_MS);
     expect(contents.capturePage).toHaveBeenCalled();
     await pending.paint();
 
@@ -256,7 +326,7 @@ describe('a launch warms the tabs it restored cold (ONL-3153)', () => {
     host.window.emit('closed');
   });
 
-  it('uncovers a press whose warm never paints once the ceiling passes', () => {
+  it('never uncovers an unpainted warm when the former ceiling passes', () => {
     const { host } = hostShowingHome();
     const cold = { id: 'restored', workspacePath: '/fixture/restored', isWorking: false };
     host.tabs.set(cold.id, cold);
@@ -265,15 +335,14 @@ describe('a launch warms the tabs it restored cold (ONL-3153)', () => {
     jest.advanceTimersByTime(PREWARM_GAP_MS);
 
     host.activate(cold.id);
-    jest.advanceTimersByTime(COVER_GROUND_MS);
+    jest.advanceTimersByTime(FORMER_COVER_GROUND_MS);
 
-    // Past the ceiling an empty view is the lesser evil: the cover is the Tab the user left.
-    expect(host.visibleId).toBe(cold.id);
-    expect(host.presenting).toBeUndefined();
+    expect(host.visibleId).toBe('home');
+    expect(host.presenting).toBeDefined();
     host.window.emit('closed');
   });
 
-  it('uncovers at two frames when the warm already took one', async () => {
+  it('goes straight on screen when the warm already took a frame, asking for one behind it (ONL-3528)', async () => {
     const pending = hostShowingHome();
     const { host, contents } = pending;
     const cold = { id: 'restored', workspacePath: '/fixture/restored', isWorking: false };
@@ -283,12 +352,14 @@ describe('a launch warms the tabs it restored cold (ONL-3153)', () => {
     jest.advanceTimersByTime(PREWARM_GAP_MS);
     contents.ipc.emit(IPC_SEND.uiReady, fromMainFrame(contents));
     await pending.paint();
-    pending.nextFrame();
+    const captures = contents.capturePage.mock.calls.length;
 
     host.activate(cold.id);
-    jest.advanceTimersByTime(COVER_HOLD_MS);
 
     expect(host.visibleId).toBe(cold.id);
+    // The one the watch behind it asks for, which nothing on screen waits on.
+    expect(contents.capturePage).toHaveBeenCalledTimes(captures + 1);
+    expect(host.presenting).toBeUndefined();
     host.window.emit('closed');
   });
 
@@ -300,14 +371,14 @@ describe('a launch warms the tabs it restored cold (ONL-3153)', () => {
     host.order.push(cold.id);
     host.armSpare();
     jest.advanceTimersByTime(PREWARM_GAP_MS);
-    expect(cold.warming?.phase).toBe('loading');
+    expect(frameFor(pending.view as unknown as WebContentsView).ready).toBe(false);
 
     contents.ipc.emit(IPC_SEND.uiReady, fromMainFrame(contents));
-    expect(cold.warming?.phase).toBe('ready');
+    expect(frameFor(pending.view as unknown as WebContentsView).ready).toBe(true);
     expect(contents.capturePage).toHaveBeenCalled();
     await pending.paint();
 
-    expect(cold.warming?.phase).toBe('primed');
+    expect(frameFor(pending.view as unknown as WebContentsView).drawable).toBe(true);
     host.window.emit('closed');
   });
 
@@ -363,7 +434,8 @@ describe('a launch warms the tabs it restored cold (ONL-3153)', () => {
     host.activate('restored-a');
     jest.advanceTimersByTime(PREWARM_GAP_MS);
 
-    expect(restored['restored-b']?.warming?.phase).toBe('loading');
+    expect(restored['restored-b']?.view).toBeDefined();
+    expect(frameFor(restored['restored-b']!.view as WebContentsView).ready).toBe(false);
     host.window.emit('closed');
   });
 
@@ -452,7 +524,7 @@ describe('a Tab is rebuilt while its old view is still closing', () => {
     // The failed wake tore the old view down and the same press built a new one, in one turn.
     expect(tab.view).toBe(view);
     expect(host.activeId).toBe(tab.id);
-    expect(host.visibleId).toBe(tab.id);
+    expect(host.visibleId).toBe('home');
 
     oldContents.emit('destroyed');
     expect(isWatched(tab)).toBe(true);
@@ -493,8 +565,8 @@ describe('a Tab is rebuilt while its old view is still closing', () => {
     expect(tab.view).toBe(view);
     expect(oldContents.listenerCount('destroyed')).toBe(0);
     expect(isWatched(tab)).toBe(true);
-    expect(awaitsFirstPaint(tab)).toBe(false);
-    expect(host.visibleId).toBe(tab.id);
+    expect(awaitsFirstPaint(tab)).toBe(true);
+    expect(host.visibleId).toBe('home');
 
     oldContents.emit('destroyed');
     contents.ipc.emit(IPC_SEND.uiReady, fromMainFrame(contents));
@@ -505,21 +577,28 @@ describe('a Tab is rebuilt while its old view is still closing', () => {
     host.window.emit('closed');
   });
 
-  it('a Tab cooled under its watch and pressed onto a painted spare is revealed as any warm Tab, carrying nothing from the view it lost', () => {
-    const { host, tab, view, home } = watchedOldView();
+  it('holds a promoted spare for its editor report even when its parked ground is ready', async () => {
+    const { host, tab, view, home, currentAnswer } = watchedOldView();
     host.teardown(tab.id);
     expect(tab.view).toBeUndefined();
-    host.spare.take.mockReturnValueOnce({ id: 'tab-9', view, hasPainted: true });
+    frameFor(view as unknown as WebContentsView).dispatch('ready');
+    host.spare.take.mockReturnValueOnce({ id: 'tab-9', view });
 
     host.activate(tab.id);
 
     const moved = host.tabs.get('tab-9');
     expect(moved.view).toBe(view);
-    expect(moved.firstPaint).toBeUndefined();
-    // Behind the cover, as a painted view is: the Tab the user left stays up until this one redraws or the hold ends.
-    expect(host.visibleId).toBe(home.id);
-    jest.advanceTimersByTime(COVER_HOLD_MS);
+    expect(moved.firstPaint?.kind).toBe('waiting');
+    expect(host.visibleId).toBe('home');
+    view.webContents.ipc.emit(IPC_SEND.uiReady, fromMainFrame(view.webContents));
+    currentAnswer()({ isEmpty: () => false });
+    await Promise.resolve();
+    expect(host.visibleId).toBe('home');
+    expect(home.view.setVisible).not.toHaveBeenCalledWith(false);
+    reportPresented(view.webContents);
     expect(host.visibleId).toBe('tab-9');
+    expect(home.view.setVisible.mock.calls.filter(([shown]) => !shown)).toHaveLength(1);
+    expect(jest.getTimerCount()).toBe(0);
     host.window.emit('closed');
   });
 

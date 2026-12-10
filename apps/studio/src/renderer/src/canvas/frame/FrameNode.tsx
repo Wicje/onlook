@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { WebviewTag } from 'electron';
 import { useShallow } from 'zustand/react/shallow';
+import { FrameRunIntentContext } from './runIntent.js';
 import {
   useReactFlow,
   useStore as useFlowStore,
@@ -24,21 +25,22 @@ import {
   MIN_FRAME_SIZE,
   resizeCeiling,
   resizeFloor,
+  type FrameNodeData,
   type FrameNode as FrameNodeType,
 } from '../model.js';
 import { CanvasNodeMenu } from '../menu/CanvasNodeMenu.jsx';
-import { windowViewRect } from '../placement.js';
 import { FrameRing } from './FrameRing.jsx';
 import { focusedFrameId } from '../elementPicking.js';
-import { armedNodeId, isFrameShielded, useCanvasStore } from '../store.js';
+import { armedNodeId, isFrameShielded, useCanvasStore, type CanvasMode } from '../store.js';
 import { NodeResizeHandles } from '../NodeResizeHandles.jsx';
 import { FrameQuote } from './FrameQuote.js';
-import { frameCover, isAskableCover, olderCover, type CoverAction } from './coverState.js';
+import { frameCover, isAskableCover, olderCover, recoveryAction, type CoverAction } from './coverState.js';
 import { coverAsk } from './coverAsk.js';
 import { FrameCover } from './FrameCover.js';
 import { useHeldCover } from './useHeldCover.js';
 import { useFlag } from '../../flags/store.js';
 import { canSubmitPrompt, useAgentStore } from '../../agent/store.js';
+import { useIsInPlace } from '../../workspace/store.js';
 import {
   chromeScale,
   FRAME_CHROME_ABOVE,
@@ -47,8 +49,8 @@ import {
   isChromeCompact,
   isPickerLive,
   readGuestZoom,
-  isChromeVisible,
 } from './geometry.js';
+import { clearanceAbove, frameBarPhase, plantedPositions } from './bar.js';
 import { InlineElementChat } from '../InlineElementChat.jsx';
 import { anchorFlowBox, nodeAnchorRect, type InlineChatRecord } from '../inlinePlacement.js';
 import { useInlineChatPresence } from '../useInlineChatPresence.js';
@@ -59,7 +61,7 @@ import { useFrameWebview } from './useFrameWebview.js';
 import { useFrameAttachUrl } from './useFrameAttachUrl.js';
 import { bindGuestReady } from './guestReady.js';
 import { ignoreRefusal } from '../../refusal.js';
-import { isFrameReadable } from './idle.js';
+import { isFrameReadable, isFrameVisible } from './idle.js';
 import { useFrameIdle } from './useFrameIdle.js';
 import { useLatestRef } from '../../useLatestRef.js';
 import { useTabFrames } from './tabFrames.js';
@@ -71,6 +73,7 @@ import { useFrameScroll } from './useFrameScroll.js';
 import { useCameraMotion } from '../cameraMotion.js';
 import { isGestureInFlight, useFramePicker } from './useFramePicker.js';
 import { FrameRecovery, useRecoveryAsk } from './FrameRecovery.js';
+import { onFrameReloadRequest } from './reloadRequests.js';
 import { useServerStore } from '../../server/store.js';
 import { useStartUnderWay } from '../../server/useStartUnderWay.js';
 import { studio } from '../../bridge.js';
@@ -91,14 +94,32 @@ export function FrameNode({
   id,
   data,
   selected,
+  dragging,
   width,
   height,
   positionAbsoluteX,
   positionAbsoluteY,
 }: NodeProps<FrameNodeType>): React.JSX.Element {
+  const reportRunIntent = useContext(FrameRunIntentContext);
   const webviewRef = useRef<WebviewTag | null>(null);
   const isHovered = useCanvasStore((state) => state.hoveredNodeId === id);
   const isFocused = useCanvasStore((state) => focusedFrameId(state) === id);
+  // The toolbar owns the draft, so a keystroke never reaches this node; only the phase does.
+  const [isAddressEditing, setIsAddressEditing] = useState(false);
+  const planted = useCanvasStore((state) => plantedPositions(state.duplicateDrag, state.doc));
+  // One value, so a camera tick that does not change it ends at the store's equality check.
+  const barPhase = useFlowStore((state) =>
+    frameBarPhase({
+      clearanceAbove: clearanceAbove(state.nodes, id, planted),
+      zoom: state.transform[2],
+      isSelected: selected,
+      isHovered,
+      isFocused,
+      isEditingAddress: isAddressEditing,
+      isDragging: dragging,
+    }),
+  );
+  const isBarShown = barPhase === 'shown';
   const hasHeldElement = useCanvasStore((state) =>
     state.elementSelections.some((selection) => selection.frameNodeId === id),
   );
@@ -122,21 +143,20 @@ export function FrameNode({
     const record = shownInlineChat(state, id);
     return record === null ? undefined : state.elementAnchorRects[record.anchorId];
   });
-  const { getViewport, screenToFlowPosition } = useReactFlow();
+  const { getViewport } = useReactFlow();
   const needsZoom = selected || isArmed || inlineChat !== null || data.health !== 'live' || data.serverCover !== undefined;
   const zoom = useFlowStore((state) => needsZoom ? state.transform[2] : 1);
   const isNodeChat = inlineChat?.anchor === 'node';
-  const isChromeShownForChat = isChromeVisible({ zoom, isSelected: selected });
   const nodeRect = useMemo(
     () =>
       isNodeChat
         ? nodeAnchorRect(
             { width: width ?? 0, height: height ?? 0 },
-            isChromeShownForChat ? FRAME_CHROME_ABOVE : 0,
+            isBarShown ? FRAME_CHROME_ABOVE : 0,
             zoom,
           )
         : undefined,
-    [isNodeChat, width, height, isChromeShownForChat, zoom],
+    [isNodeChat, width, height, isBarShown, zoom],
   );
   const inlinePresence = useInlineChatPresence(inlineChat, nodeRect ?? elementAnchorRect);
   // A boolean, so a pan tick that does not cross the line ends at the store's equality check.
@@ -151,23 +171,10 @@ export function FrameNode({
     }),
   );
   const isChromeCompactNow = useFlowStore((state) =>
-    isChromeCompact((width ?? 0) * state.transform[2]),
+    isChromeCompact((width ?? 0) * state.transform[2], selected),
   );
-  const serverCover = data.serverCover;
-  const recoveryUrl = frameRecoveryUrl(data);
   const discarded = useTabFrames((state) => state.discarded);
   const discardEpoch = useTabFrames((state) => state.epoch);
-  const effectiveHealth = serverCover !== undefined ? 'unreachable' : data.health;
-  const startUnderWay = useStartUnderWay();
-  const shownFacts = { ...frameShownFacts(data), serverStarting: data.serverStarting === true || startUnderWay !== null };
-  const under = frameUnderQuote(shownFacts);
-  const coversOn = useFlag('frame-covers');
-  const older = olderCover({ serverCover, serverStarting: data.serverStarting === true, health: data.health, serverLive: data.serverLive === true, loadFailure: data.loadFailure });
-  const isDead = coversOn ? under.kind === 'load-failed' || under.kind === 'unreachable' : older.isDead;
-  const canAsk = useAgentStore(canSubmitPrompt);
-  const recoveryDetail = t(serverCover === undefined ? 'frame.health.unreachable.tooltip' : SERVER_COVER_COPY[serverCover], { url: displayUrl(recoveryUrl) });
-  const recoveryAsk = useRecoveryAsk(id);
-
   // The nonce is the webview's `key`: a remount survives a wedged renderer or dead HMR socket that `reload()` does not (ONL-1922).
   // `null` until the first refresh so `src` tracks `homeUrl`; after it the url changes only with the nonce.
   const [refresh, setRefresh] = useState<{
@@ -182,17 +189,56 @@ export function FrameNode({
   const refreshCurrent = refresh !== null && refresh.epoch === guestEpoch && refresh.discardEpoch === discardEpoch ? refresh : null;
   const mountNonce = refresh?.nonce ?? 0;
   const mountUrl = refreshCurrent?.url ?? data.homeUrl;
+  const attempt = `${mountNonce}:${guestEpoch}:${discardEpoch}`;
+  // What the guest keeps across an idle release: both its picture and its recovery attempt survive one (ONL-3414).
+  const acrossRelease = `${mountNonce}:${guestEpoch}`;
+  const attachmentKey = JSON.stringify([mountUrl, attempt]);
+  const [blockedAttachment, setBlockedAttachment] = useState<{ key: string; entries: ReturnType<typeof useCanvasStore.getState>['serverEntries'] } | null>(null);
+  const serverEntries = useCanvasStore((state) => blockedAttachment === null ? null : state.serverEntries);
+  const onAttachRefused = useCallback((reason: 'blocked' | 'unavailable') => {
+    if (reason === 'blocked') setBlockedAttachment({ key: attachmentKey, entries: useCanvasStore.getState().serverEntries });
+    useCanvasStore.getState().noteFrameLoad(id, { kind: 'attachment-refused' });
+  }, [attachmentKey, id]);
+  useEffect(() => {
+    if (blockedAttachment === null || (blockedAttachment.key === attachmentKey && blockedAttachment.entries === serverEntries)) return;
+    setBlockedAttachment(null);
+    useCanvasStore.getState().noteFrameLoad(id, { kind: 'restart' });
+  }, [blockedAttachment, attachmentKey, serverEntries, id]);
+  const serverCover = blockedAttachment?.key === attachmentKey && blockedAttachment.entries === serverEntries ? 'occupied' : data.serverCover;
+  const recoveryUrl = frameRecoveryUrl(data);
+  const effectiveHealth = serverCover !== undefined ? 'unreachable' : data.health;
+  const startUnderWay = useStartUnderWay();
+  const shownFacts = { ...frameShownFacts(data), cover: serverCover, serverStarting: data.serverStarting === true || startUnderWay !== null };
+  const under = frameUnderQuote(shownFacts);
+  const coversOn = useFlag('frame-covers');
+  const older = olderCover({ serverCover, serverStarting: data.serverStarting === true, health: data.health, serverLive: data.serverLive === true, loadFailure: data.loadFailure });
+  const isDead = coversOn ? under.kind === 'load-failed' || under.kind === 'unreachable' || under.kind === 'crashed' : older.isDead;
+  const isInPlace = useIsInPlace();
+  const canAsk = useAgentStore(canSubmitPrompt) && !isInPlace;
+  const pageCrashed = under.kind === 'crashed';
+  const recoveryTitle = t(pageCrashed ? 'frame.covers.pageCrashed.title' : serverCover === undefined ? 'frame.covers.nothing.title' : SERVER_COVER_TITLE[serverCover], { port: urlPort(recoveryUrl) });
+  const recoveryDetail = t(pageCrashed ? 'frame.covers.pageCrashed.body' : serverCover === undefined ? 'frame.health.unreachable.tooltip' : SERVER_COVER_COPY[serverCover], { url: displayUrl(recoveryUrl) });
+  const recoveryAsk = useRecoveryAsk(id);
+
   const [hasSettled, setHasSettled] = useState(data.health !== 'loading');
   if (!hasSettled && data.health !== 'loading') setHasSettled(true);
+  const unreachable = data.health === 'unreachable';
+  const [failedGuest, setFailedGuest] = useState<
+    { phase: 'available' } | { phase: 'stopped'; attempt: string; target: FrameNodeData['target'] }
+  >(() => unreachable ? { phase: 'stopped', attempt: acrossRelease, target: data.target } : { phase: 'available' });
+  if ((failedGuest.phase === 'stopped') !== unreachable) setFailedGuest(unreachable ? { phase: 'stopped', attempt: acrossRelease, target: data.target } : { phase: 'available' });
+  const suspended = (under.kind === 'unreachable' || under.kind === 'crashed') && (failedGuest.phase === 'available' || (failedGuest.attempt === acrossRelease && failedGuest.target === data.target));
   // An arriving Frame flies without its page: a heavy load mid-flight stutters the film, so the guest mounts when it lands.
-  const hasGuest = serverCover === undefined && !discarded && !isArriving;
-  const attachUrl = useFrameAttachUrl(id, mountUrl, `${mountNonce}:${guestEpoch}:${discardEpoch}`, hasGuest);
+  const canMountGuest = serverCover === undefined && !discarded && !isArriving;
+  const hasGuest = canMountGuest && !suspended;
+  const attachUrl = useFrameAttachUrl(id, mountUrl, attempt, hasGuest, onAttachRefused);
+  const toolbarData = useMemo(() => hasGuest && attachUrl !== undefined ? data : { ...data, canGoBack: false, canGoForward: false }, [data, hasGuest, attachUrl]);
 
   const currentUrl = data.currentUrl;
   const retargetFrame = useCanvasStore((state) => state.retargetFrame);
   const remountGuest = useCallback(
     (url: string, bypassCache: boolean) => {
-      if (!hasGuest) return;
+      if (!canMountGuest) return;
       setRefresh((previous) => ({
         nonce: (previous?.nonce ?? 0) + 1,
         url,
@@ -201,7 +247,7 @@ export function FrameNode({
         discardEpoch,
       }));
     },
-    [hasGuest, guestEpoch, discardEpoch],
+    [canMountGuest, guestEpoch, discardEpoch],
   );
   /** The toolbar reloads where the guest sits (ONL-2897). */
   const refreshGuest = useCallback(
@@ -210,6 +256,7 @@ export function FrameNode({
     },
     [remountGuest, currentUrl],
   );
+  useEffect(() => onFrameReloadRequest((ids) => { if (ids.has(id)) refreshGuest(false); }), [id, refreshGuest]);
 
   const guestInstance = `${mountNonce}:${guestEpoch}:${discardEpoch}:${attachUrl ?? ''}`;
 
@@ -228,24 +275,36 @@ export function FrameNode({
   const quote = coversOn && shown.kind === 'quote' ? shown.quote : undefined;
   const quoteZoom = useFlowStore((state) => (quote === undefined ? 1 : state.transform[2]));
   const shows = useHeldCover(frameCover(shown, { hasLoaded: hasSettled, canAsk, startedBy: startUnderWay ?? 'agent' }));
+  // Reload remounts the guest, which a server cover refuses, so the toolbar offers it only where it acts (ONL-3415).
+  const needsRecovery = canMountGuest && (coversOn ? shows.kind === 'cover' && recoveryAction(shows.actions) !== undefined : older.recoverable);
   const pickerLive = isPickerLive({ tool, mode, isExportMode }) && (selected || isFocused) && quote === undefined;
   const isScrollKeyOn = useScrollKeyStore((state) => scrollKeyOnFrame(state, id));
   const scroll = useFrameScroll(webviewRef, guestInstance,
     scrollbarEligible({ armed: isArmed, isScrollKeyOn, mode, exporting: isExportMode, hasGuest, health: data.health }));
   const moving = useCameraMotion((state) => state.moving);
-  const [wasReadable, setWasReadable] = useState(true);
-  const isReadable = useFlowStore((state) =>
-    isFrameReadable(
+  const staysActive = mode === 'interact' ? isFrameVisible : isFrameReadable;
+  // Each mode remembers on its own, so what Design does with a Frame never depends on a visit to Preview (ONL-3396).
+  const [wasActive, setWasActive] = useState<Record<CanvasMode, boolean>>({ design: true, interact: true });
+  const isActive = useFlowStore((state) =>
+    staysActive(
       { x: positionAbsoluteX, y: positionAbsoluteY, width: width ?? 0, height: height ?? 0 },
       { width: state.width, height: state.height, transform: state.transform },
-      wasReadable,
+      wasActive[mode],
     ),
   );
-  useEffect(() => { if (!moving) setWasReadable(isReadable); }, [moving, isReadable]);
-  const canPause = !isReadable && !pickerLive && !hasHeldElement && !isResizing &&
+  useEffect(() => {
+    if (!moving) setWasActive((previous) => previous[mode] === isActive ? previous : { ...previous, [mode]: isActive });
+  }, [moving, isActive, mode]);
+  // No hysteresis: a Frame with any pixel on screen is one the user can see, and pauses only under a picture (ONL-3396).
+  const isOnScreen = useFlowStore((state) =>
+    isFrameVisible(
+      { x: positionAbsoluteX, y: positionAbsoluteY, width: width ?? 0, height: height ?? 0 },
+      { width: state.width, height: state.height, transform: state.transform },
+    ),
+  );
+  const canPause = !isActive && !pickerLive && !hasHeldElement && !isResizing &&
     !inlineChat && !data.working && data.health === 'live';
-  const pictureKey = `${mountNonce}:${guestEpoch}`;
-  const thumbnail = useFrameIdle(webviewRef, canPause, guestInstance, hasGuest, pictureKey);
+  const { picture: thumbnail, pictureFailed } = useFrameIdle(webviewRef, { idle: canPause, instance: guestInstance, hasGuest, pictureKey: acrossRelease, seen: isOnScreen, loadPhase: data.loadPhase });
   // A resize does not reload, so without this the Frame wakes under a picture of its older shape (ONL-2987).
   const picturedShape = useRef<string | null>(null);
   useEffect(() => {
@@ -320,7 +379,9 @@ export function FrameNode({
     const match = matchServerPort(entries, recoveryUrl);
     // The recovery address decides the act, not where the guest sits: its own server is what a Start could lift (ONL-2897).
     if (serverCover !== undefined || isStartableCover(frameServerCover(entries, recoveryUrl))) {
-      studio().serverIntent({ press: 'start', ...(match === undefined ? {} : { entryIds: [match.entry.entryId] }) });
+      const intent = { press: 'start' as const, ...(match === undefined ? {} : { entryIds: [match.entry.entryId] }) };
+      if (reportRunIntent !== null) reportRunIntent(intent);
+      else studio().serverIntent(intent);
     } else {
       retargetFrame(recoveryUrl, id);
       remountGuest(recoveryUrl, false);
@@ -346,18 +407,12 @@ export function FrameNode({
     maxHeight: resizeCeiling(MAX_FRAME_SIZE.height, settledHeight ?? height),
   };
 
-  const isChromeShown = useFlowStore((state) => isChromeVisible({ zoom: state.transform[2], isSelected: selected }));
-  const duplicateSource = useCanvasStore((state) => {
-    const drag = state.duplicateDrag;
-    if (!drag || drag.isCancelled || !drag.members.has(id)) return null;
-    return state.doc?.nodes[id] ?? null;
-  });
+  const duplicateSource = planted?.get(id) ?? null;
 
   return (
     <>
       <CanvasNodeMenu
         nodeId={id}
-        readViewRect={() => windowViewRect(screenToFlowPosition, window)}
         readZoom={() => getViewport().zoom}
       >
       {/* Sized in px: Astryx's right-click wrapper hugs its content, so a `height: 100%` child collapses inside it. */}
@@ -369,7 +424,7 @@ export function FrameNode({
         data-testid="frame-node"
         data-frame-health={effectiveHealth}
         data-server-cover={serverCover}
-        data-chrome={isChromeShown ? 'visible' : 'hidden'}
+        data-bar={barPhase}
         data-arriving={isArriving || undefined}
         // The resize controls and the hanging chrome anchor to this box; the transform plants the ⌥-drag source while React Flow moves its wrapper (ONL-2128).
         style={{
@@ -383,7 +438,7 @@ export function FrameNode({
         }}
       >
         {/* Padding, not margin: inside the transform it holds screen size. Not `NodeToolbar`: it portals off the frame's drag surface. */}
-        {isChromeShown ? (
+        {isBarShown ? (
         <VStack
           className="frame-chrome"
           style={{
@@ -399,13 +454,15 @@ export function FrameNode({
         >
           <FrameToolbar
             frameId={id}
-            data={data}
+            data={toolbarData}
             webviewRef={webviewRef}
             isAddressOccluded={isAddressOccluded}
             compact={isChromeCompactNow}
             isAccented={selected || isHovered || isFocused}
             hasControls={isArmed}
+            needsRecovery={needsRecovery}
             onRefresh={refreshGuest}
+            onAddressEditChange={setIsAddressEditing}
             refreshNonce={mountNonce}
           />
         </VStack>
@@ -429,13 +486,14 @@ export function FrameNode({
                 {t(SERVER_COVER_COPY[serverCover], { url: displayUrl(data.currentUrl) })}
               </Text>}
             </Center>
-          ) : !discarded && attachUrl !== undefined && (
+          ) : hasGuest && attachUrl !== undefined && (
             /* `src` changes only with the `key`, so a re-render never reloads the user's app; navigation goes through the element's API. */
             <webview
               key={`guest-${guestInstance}`}
               id={`frame-page-${id}`}
               ref={webviewRef}
               src={attachUrl}
+              tabIndex={isOnScreen ? undefined : -1}
               // Shared: a login in one frame holds in every frame of the same app.
               partition="persist:studio-frames"
               className="nodrag nopan nowheel"
@@ -453,7 +511,7 @@ export function FrameNode({
           )}
 
           {serverCover === undefined && !isDead && (
-            <FrameIdleThumbnail key={pictureKey} thumbnail={thumbnail} />
+            <FrameIdleThumbnail key={acrossRelease} thumbnail={thumbnail} reveal={discarded || data.loadPhase !== 'ready' ? 'immediate' : 'fade'} onDecodeFailed={pictureFailed} />
           )}
 
           {!coversOn && (older.isStarting || (serverCover === undefined && data.health === 'loading' && thumbnail === null)) && <FrameLoadingLabel scale={scale} />}
@@ -562,7 +620,12 @@ export function FrameNode({
               frameId={id}
               url={recoveryUrl}
               detail={recoveryDetail}
+              note={serverCover === 'dead' && !pageCrashed ? undefined : recoveryDetail}
+              title={recoveryTitle}
+              showsActions={selected || isHovered || isFocused}
+              isSelected={selected}
               scale={scale}
+              hasAgent={!isInPlace}
               onRestart={recover}
             />
           )}
@@ -677,6 +740,14 @@ const SERVER_COVER_COPY: Record<FrameServerCover, StringKey> = {
   container: 'frame.cover.container',
 };
 
+const SERVER_COVER_TITLE: Record<FrameServerCover, StringKey> = {
+  'non-started': 'frame.covers.notStarted.title',
+  dead: 'frame.covers.stopped.title',
+  'users-own': 'frame.covers.ownServer.title',
+  occupied: 'frame.covers.portTaken.title',
+  container: 'frame.covers.container.title',
+};
+
 
 export function FrameLoadingLabel({ scale = 1 }: { scale?: number }): React.JSX.Element {
   return (
@@ -693,4 +764,12 @@ export function FrameLoadingLabel({ scale = 1 }: { scale?: number }): React.JSX.
       </div>
     </Center>
   );
+}
+
+function urlPort(url: string): string {
+  try {
+    return new URL(url).port;
+  } catch {
+    return '';
+  }
 }

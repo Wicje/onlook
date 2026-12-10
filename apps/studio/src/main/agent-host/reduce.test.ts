@@ -24,6 +24,53 @@ function makeLog(): { log: EventLog; emitted: StudioEvent[] } {
 
 const types = (emitted: StudioEvent[]): string[] => emitted.map((e) => e.type);
 
+it('publishes Claude preparation and request status for the turn that owns it', () => {
+  const { log, emitted } = makeLog();
+  const turnId = log.beginTurn('studio');
+  handleSdkMessage(log, { type: 'system', subtype: 'status', status: 'compacting' });
+  handleSdkMessage(log, { type: 'system', subtype: 'status', status: 'requesting' });
+  handleSdkMessage(log, { type: 'system', subtype: 'status', status: null });
+  handleSdkMessage(log, { type: 'system', subtype: 'status', status: 'requesting' }, { interrupted: true });
+  expect(emitted.filter(event => event.type === 'turn.status')).toEqual([
+    expect.objectContaining({ turnId, status: 'compacting' }),
+    expect.objectContaining({ turnId, status: 'requesting' }),
+    expect.objectContaining({ turnId, status: null }),
+  ]);
+});
+
+it('a cleared Claude status never starts or restarts progress', () => {
+  const { log, emitted } = makeLog();
+  handleSdkMessage(log, { type: 'system', subtype: 'status', status: null });
+  expect(foldSessionState(emitted).turnProgress).toBeUndefined();
+  const turnId = log.beginTurn();
+  log.push({ type: 'turn.started', turnId });
+  log.push({ type: 'text.start', blockId: 'answer' });
+  log.push({ type: 'text.delta', blockId: 'answer', delta: 'Ready' });
+  handleSdkMessage(log, { type: 'system', subtype: 'status', status: null });
+  expect(emitted.filter(event => event.type === 'turn.status').map(event => event.status)).toEqual([null, null]);
+  expect(foldSessionState(emitted).turnProgress).toEqual({ turnId, phase: 'responding' });
+});
+
+describe('the model selection reported by Claude init', () => {
+  it('resolves automatic display without declaring a deliberate pick', () => {
+    const { log, emitted } = makeLog();
+    handleSdkMessage(log, { type: 'system', subtype: 'init', model: 'runtime-model' });
+    expect(foldSessionState(emitted).modelSelection).toEqual({ kind: 'default', resolved: 'runtime-model' });
+  });
+
+  it('keeps an explicit pick even if the runtime reports a different model', () => {
+    const { log, emitted } = makeLog();
+    handleSdkMessage(log, { type: 'system', subtype: 'init', model: 'runtime-model' }, { modelPick: 'chosen-model' });
+    expect(foldSessionState(emitted).modelSelection).toEqual({ kind: 'picked', model: 'chosen-model' });
+  });
+
+  it('leaves automatic unresolved when init contains no model', () => {
+    const { log, emitted } = makeLog();
+    handleSdkMessage(log, { type: 'system', subtype: 'init' });
+    expect(foldSessionState(emitted).modelSelection).toEqual({ kind: 'default' });
+  });
+});
+
 describe('parseQuestions', () => {
   it('drops what cannot be answered and keeps what can, from the same payload', () => {
     // Every rejection beside one survivor: an all-malformed payload passes a validator that returns nothing.
@@ -592,7 +639,10 @@ describe('a streamed tool_use block (ONL-2142)', () => {
     const refined = emitted[2];
     if (refined?.type !== 'tool.update') throw new Error('shape');
     expect(refined.status).toBe('in_progress');
-    expect(refined.input).toEqual(input);
+    expect(refined.input).toEqual({ file_path: input.file_path });
+    log.endTool('toolu_w', 'completed');
+    const end = emitted.at(-1);
+    expect(end?.type === 'tool.end' ? end.additions : undefined).toBe(1);
 
     handleSdkMessage(log, {
       type: 'user',

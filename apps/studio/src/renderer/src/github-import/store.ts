@@ -3,10 +3,13 @@ import type { GithubEntryPoint, GithubImportCommand, GithubImportState } from '@
 import { capable } from '../capabilities.js';
 import { flagEnabled } from '../flags/store.js';
 import { studio } from '../bridge.js';
+import { withDeadline } from '../../../lib/with-deadline.js';
 
 export const EMPTY_GITHUB: GithubImportState = {
-  enabled: false, connection: { status: 'disconnected' }, repositories: [], branches: [], phase: 'idle', progress: 0,
+  enabled: false, connection: { status: 'checking' }, repositories: [], branches: [], phase: 'idle', progress: 0,
 };
+
+export const GITHUB_STATUS_TIMEOUT_MS = 10_000;
 
 export const useGithubImport = create<{
   state: GithubImportState;
@@ -21,6 +24,7 @@ interface Dispatch {
   queue: Promise<unknown>;
 }
 let dispatch: Dispatch = { requests: new Map(), queue: Promise.resolve() };
+let statusFlight: { request: Promise<GithubImportState>; phase: 'pending' | 'expired' } | undefined;
 /** The connection the person opened in the browser; the watcher polls only while it is unanswered. */
 let connection: 'idle' | 'waiting' = 'idle';
 
@@ -92,26 +96,52 @@ async function performCommand(command: GithubImportCommand, owner: Dispatch): Pr
   if (owner !== dispatch) return EMPTY_GITHUB;
   if (!githubOffered()) return EMPTY_GITHUB;
   try {
-    const state = await studio().githubImport(command);
+    const trackStatus = command.kind === 'status' && useGithubImport.getState().state.phase !== 'cloning';
+    if (trackStatus && statusFlight === undefined) {
+      const flight = { request: studio().githubImport(command), phase: 'pending' as 'pending' | 'expired' };
+      statusFlight = flight;
+      void flight.request.then((state) => {
+        if (statusFlight === flight) {
+          const loadRepositories = flight.phase === 'expired' && state.connection.status === 'connected' && useGithubImport.getState().state.connection.status !== 'connected';
+          if (flight.phase === 'expired' || owner !== dispatch) {
+            applyState(owner === dispatch ? state : { ...useGithubImport.getState().state, connection: state.connection });
+          }
+          statusFlight = undefined;
+          if (loadRepositories) void githubCommand({ kind: 'repositories' }, true);
+        }
+      }, () => { if (statusFlight === flight) statusFlight = undefined; });
+    }
+    const flight = trackStatus ? statusFlight : undefined;
+    const request = flight?.request ?? studio().githubImport(command);
+    const needsDeadline = command.kind === 'status';
+    const state = await (needsDeadline ? withDeadline(request, GITHUB_STATUS_TIMEOUT_MS, () => {
+      if (flight !== undefined) flight.phase = 'expired';
+      throw new Error('GitHub status timed out');
+    }) : request);
     if (owner === dispatch) {
       if (command.kind === 'start') connection = state.connection.status === 'connecting' ? 'waiting' : 'idle';
       if (state.connection.status === 'connected' || command.kind === 'begin' || command.kind === 'cancel' || (command.kind === 'leave' && command.next !== 'waiting')) connection = 'idle';
-      const previous = useGithubImport.getState().state;
-      useGithubImport.setState({ state: {
-        ...state,
-        connection: JSON.stringify(previous.connection) === JSON.stringify(state.connection) ? previous.connection : state.connection,
-        repositories: JSON.stringify(previous.repositories) === JSON.stringify(state.repositories) ? previous.repositories : state.repositories,
-      } });
+      applyState(state);
     }
     return owner === dispatch ? state : EMPTY_GITHUB;
   } catch {
-    if (command.kind === 'status' && owner === dispatch && useGithubImport.getState().state.enabled) return useGithubImport.getState().state;
+    if (command.kind === 'status' && owner === dispatch && useGithubImport.getState().state.enabled && useGithubImport.getState().state.connection.status !== 'checking') return useGithubImport.getState().state;
     const state: GithubImportState = command.kind === 'select'
       ? { ...useGithubImport.getState().state, phase: 'failed', failure: 'network', branches: [] }
       : { ...EMPTY_GITHUB, enabled: true, connection: { status: 'unavailable', reason: 'provider_unavailable' } };
     if (owner === dispatch) useGithubImport.setState({ state });
     return owner === dispatch ? state : EMPTY_GITHUB;
   }
+}
+
+function applyState(state: GithubImportState): void {
+  if (state.connection.status === 'connected') connection = 'idle';
+  const previous = useGithubImport.getState().state;
+  useGithubImport.setState({ state: {
+    ...state,
+    connection: JSON.stringify(previous.connection) === JSON.stringify(state.connection) ? previous.connection : state.connection,
+    repositories: JSON.stringify(previous.repositories) === JSON.stringify(state.repositories) ? previous.repositories : state.repositories,
+  } });
 }
 
 export async function primeGithub(background = true): Promise<void> {
@@ -173,12 +203,20 @@ export function watchGithub(): () => void {
   const focus = (): void => { void refresh(); };
   window.addEventListener('focus', focus);
   const stop = studio().onAuthChanged(() => {
+    statusFlight = undefined;
     retire();
     connection = 'idle';
     useGithubImport.setState({ state: EMPTY_GITHUB, pendingCommands: [], progressCommands: [] });
     void primeGithub();
   });
+  /* Pushed when a clone stops with no request left to carry it, and applied behind the answers already on their way: each replaces the whole state, and left before main had the line (ONL-3389). */
+  const notices = studio().onGithubImportNotice((notice) => {
+    const owner = dispatch;
+    void owner.queue.then(() => {
+      if (active && owner === dispatch) useGithubImport.setState((store) => ({ state: { ...store.state, notice } }));
+    });
+  });
   const unsubscribe = useGithubImport.subscribe(schedule);
   schedule();
-  return () => { active = false; clearTimeout(timer); unsubscribe(); stop(); window.removeEventListener('focus', focus); };
+  return () => { active = false; clearTimeout(timer); unsubscribe(); stop(); notices(); window.removeEventListener('focus', focus); };
 }

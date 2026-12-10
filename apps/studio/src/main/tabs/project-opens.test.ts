@@ -3,6 +3,7 @@ import type { WebContentsView } from 'electron';
 import { IPC_EMIT, MAX_PROJECT_TABS } from '@studio/events';
 import { TabBook } from './book.js';
 import { ProjectOpens, type ProjectOpensPort } from './project-opens.js';
+import { planRestore } from './restore.js';
 import type { Tab } from './tab.js';
 import type { TabViewPool } from './view-pool.js';
 
@@ -29,6 +30,56 @@ function rig() {
   };
   return { book, opens, log, sent, enter };
 }
+
+describe('opening a Project held by another Tab', () => {
+  it('focuses the existing Project with click attribution and keeps Projects open', () => {
+    const { book, opens, log, enter } = rig();
+    enter('project', 4, '/p/a');
+    const projects = enter('projects', 5);
+    book.select('projects');
+    expect(opens.focusProjectOpen(5, '/p/a')).toBe(true);
+    expect(log).toEqual(['activate:project:click']);
+    expect(book.hasTab('projects')).toBe(true);
+    expect(projects.workspacePath).toBeUndefined();
+    expect(opens.reservedOpenCount).toBe(0);
+  });
+
+  it('keeps the requesting Tab on the Project it already holds', () => {
+    const { book, opens, log, enter } = rig();
+    enter('project', 4, '/p/a');
+    book.select('project');
+    expect(opens.focusProjectOpen(4, '/p/a')).toBe(false);
+    expect(log).toEqual([]);
+  });
+
+  it('does not route a Project that no other Tab holds', () => {
+    const { book, opens, log, enter } = rig();
+    enter('projects', 5);
+    book.select('projects');
+    expect(opens.focusProjectOpen(5, '/p/a')).toBe(false);
+    expect(log).toEqual([]);
+  });
+
+  it('does not attribute a background view or an unknown view as a click', () => {
+    const { book, opens, log, enter } = rig();
+    enter('project', 4, '/p/a');
+    enter('projects', 5);
+    book.select('project');
+    expect(opens.focusProjectOpen(5, '/p/a')).toBe(false);
+    expect(opens.focusProjectOpen(99, '/p/a')).toBe(false);
+    expect(log).toEqual([]);
+  });
+
+  it('routes from a held Project without replacing it', () => {
+    const { book, opens, log, enter } = rig();
+    enter('a', 4, '/p/a');
+    const held = enter('b', 5, '/p/b');
+    book.select('b');
+    expect(opens.focusProjectOpen(5, '/p/a')).toBe(true);
+    expect(held.workspacePath).toBe('/p/b');
+    expect(log).toEqual(['activate:a:click']);
+  });
+});
 
 describe('a Tab naming its Project', () => {
   it('takes the Project, tells the strip, persists, and counts it shown when the Tab is the selected one', () => {
@@ -98,6 +149,29 @@ describe('a Tab naming its Project', () => {
 });
 
 describe('the Project limit', () => {
+  it('reopens a just-closed Project after restoring an oversized session, while New Draft shares the same capacity', () => {
+    const { book, opens, enter } = rig();
+    enter('home', 1);
+    const saved = Array.from({ length: 15 }, (_, index) => ({
+      workspacePath: `/p/${String(index)}`, repoIdentity: `project-${String(index)}`,
+    }));
+    const restored = planRestore({ tabs: saved, active: { kind: 'tab', workspacePath: '/p/14' } }, {
+      exists: () => true, isOpen: () => false, openProjectCount: 0,
+    });
+    for (const [index, project] of restored.tabs.entries()) enter(`p${String(index)}`, index + 10, project.workspacePath);
+    expect(book.projectTabCount()).toBe(MAX_PROJECT_TABS);
+    expect(opens.beginDraftCreation()).toBe(false);
+    const closedId = book.tabForWorkspace('/p/14')!;
+    book.remove(closedId);
+    book.unlist(closedId);
+    expect(opens.reserveProjectOpen(1, '/p/14')).toBe(true);
+    expect(opens.beginDraftCreation()).toBe(false);
+    opens.noteWorkspace(1, '/p/14');
+    expect(book.projectTabCount()).toBe(MAX_PROJECT_TABS);
+    expect(opens.reservedOpenCount).toBe(0);
+    expect(saved).toHaveLength(15);
+  });
+
   it('counts Project Tabs, the draft being created and the opens reserved ahead of their landing', () => {
     const { opens, enter } = rig();
     enter('home', 1);

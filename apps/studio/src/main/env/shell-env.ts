@@ -3,14 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { log } from '../log/index.js';
 import { envWithout, leadsOwnGroup, startChild } from './child.js';
 import { type DeadlineClock, systemClock } from './deadline.js';
-import { isWindows } from './platform.js';
+import { isMac, isWindows } from './platform.js';
 
 const logger = log('env');
 
 /** Per `CAPTURE_ARGV` rung; a wedged shell would otherwise be an app that never opens a window. */
 const CAPTURE_TIMEOUT_MS = 5_000;
+const RECOVERY_TIMEOUT_MS = 30_000;
+const CAPTURE_RETRY_MS = 30_000;
+const MAX_CAPTURE_RETRIES = 5;
 
 const MAX_BUFFER = 8 * 1024 * 1024;
+const fallbackEnvs = new WeakSet<Env>();
 
 export type Env = Record<string, string>;
 
@@ -79,8 +83,13 @@ function probe(
   env: Env,
   timeoutMs: number,
   clock: DeadlineClock,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(undefined);
+      return;
+    }
     let child;
     try {
       // A group of its own, so abandoning a wedged shell also ends what its rc started.
@@ -91,19 +100,21 @@ function probe(
     }
 
     let out = '';
-    let settled = false;
+    let phase: 'running' | 'finished' = 'running';
     const finish = (value: string | undefined): void => {
-      if (settled) return;
-      settled = true;
+      if (phase !== 'running') return;
+      phase = 'finished';
       cancelDeadline();
+      signal?.removeEventListener('abort', abandon);
       child.kill('SIGKILL');
       resolve(value);
     };
     const abandon = (): void => {
-      if (!settled) killGroup(child);
+      if (phase === 'running') killGroup(child);
       finish(undefined);
     };
     const cancelDeadline = clock.after(timeoutMs, abandon);
+    signal?.addEventListener('abort', abandon, { once: true });
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
@@ -127,15 +138,18 @@ export async function captureShellEnv(options: {
   timeoutMs?: number;
   inherited?: NodeJS.ProcessEnv;
   clock?: DeadlineClock;
+  signal?: AbortSignal;
+  interactiveOnly?: boolean;
 }): Promise<Env | undefined> {
   // Otherwise the shell reports it back and every later child that runs an `electron` binary gets a bare Node.
   const inherited = envWithout(mergeEnv(options.inherited ?? process.env), ['ELECTRON_RUN_AS_NODE']);
   const timeoutMs = options.timeoutMs ?? CAPTURE_TIMEOUT_MS;
 
   for (const argv of CAPTURE_ARGV) {
+    if (options.signal?.aborted || (options.interactiveOnly && argv[0] !== '-i')) break;
     const nonce = randomUUID();
     const { command, begin, end } = fence(nonce);
-    const raw = await probe(options.shell, [...argv, command], inherited, timeoutMs, options.clock ?? systemClock);
+    const raw = await probe(options.shell, [...argv, command], inherited, timeoutMs, options.clock ?? systemClock, options.signal);
     if (raw === undefined) continue;
 
     const payload = betweenFence(raw, begin, end);
@@ -145,6 +159,7 @@ export async function captureShellEnv(options: {
     const parsed = parseEnvBlock(payload);
     if (Object.keys(parsed).length > 0) {
       if (argv[0] === '-l') {
+        fallbackEnvs.add(parsed);
         logger.warn('interactive login-shell capture failed; using login-only environment', { captureMode: 'login-only' });
       }
       return parsed;
@@ -159,33 +174,125 @@ function loginShell(): string | undefined {
   return process.env['SHELL'] ?? '/bin/zsh';
 }
 
-let pending: Promise<Env> | undefined;
 let settled: Env | undefined;
 let generation = 0;
 let captureUserEnv = captureShellEnv;
+let recoveryClock = systemClock;
+let readInheritedEnv = () => mergeEnv(process.env);
+type CapturePhase =
+  | { kind: 'capturing' }
+  | { kind: 'waiting'; cancel: () => void }
+  | { kind: 'recovering' }
+  | { kind: 'ready' | 'exhausted' | 'superseded' };
+type CaptureRun = {
+  id: number;
+  phase: CapturePhase;
+  controller: AbortController;
+  shell: string | undefined;
+  inherited: Env;
+  env: Env;
+  initial: ReturnType<typeof Promise.withResolvers<Env>>;
+  completion: ReturnType<typeof Promise.withResolvers<Env>>;
+  attempts: number;
+};
+let current: CaptureRun | undefined;
+const githubFallbacks = new WeakMap<Env, Env>();
 
-/** Memoised as the promise: a value would let early spawns race ahead of the capture. */
+export function isShellEnvFallback(env: Env): boolean {
+  return fallbackEnvs.has(env);
+}
+
+function ownsRun(run: CaptureRun): boolean {
+  return current?.id === run.id && run.phase.kind !== 'superseded';
+}
+
+function scheduleRecovery(run: CaptureRun, delay: number): void {
+  run.phase = { kind: 'waiting', cancel: recoveryClock.after(delay, () => {
+    if (!ownsRun(run) || run.phase.kind !== 'waiting') return;
+    run.phase = { kind: 'recovering' };
+    run.attempts += 1;
+    void captureRun(run);
+  }) };
+}
+
+async function captureRun(run: CaptureRun): Promise<void> {
+  const phase = run.phase.kind;
+  if (!ownsRun(run) || (phase !== 'capturing' && phase !== 'recovering')) return;
+  const recovering = phase === 'recovering';
+  const captured = run.shell ? await captureUserEnv({
+    shell: run.shell,
+    inherited: run.inherited,
+    signal: run.controller.signal,
+    ...(recovering ? { timeoutMs: RECOVERY_TIMEOUT_MS, interactiveOnly: true } : {}),
+  }).catch(() => undefined) : undefined;
+  const env = mergeEnv(run.inherited, captured);
+  const partial = run.shell !== undefined && (!captured || isShellEnvFallback(captured));
+  if (partial) fallbackEnvs.add(env);
+  run.initial.resolve(env);
+  if (!ownsRun(run) || run.phase.kind !== phase) return;
+  if (!recovering || !partial) {
+    run.env = env;
+    settled = env;
+  }
+  if (!partial) {
+    run.phase = { kind: 'ready' };
+    run.completion.resolve(run.env);
+  } else if (run.attempts === MAX_CAPTURE_RETRIES) {
+    run.phase = { kind: 'exhausted' };
+    run.completion.resolve(run.env);
+  } else {
+    if (!recovering && !captured) logger.warn('could not resolve the login-shell environment; using the inherited environment', { shell: run.shell });
+    scheduleRecovery(run, recovering ? CAPTURE_RETRY_MS * 2 ** (run.attempts - 1) : 0);
+  }
+}
+
 export function userEnv(): Promise<Env> {
-  const capturingGeneration = generation;
-  pending ??= (async () => {
-    const shell = loginShell();
-    const inherited = mergeEnv(process.env);
+  if (!current) {
+    const inherited = readInheritedEnv();
+    const run: CaptureRun = {
+      id: ++generation, phase: { kind: 'capturing' }, controller: new AbortController(), shell: loginShell(),
+      inherited, env: inherited, initial: Promise.withResolvers<Env>(), completion: Promise.withResolvers<Env>(), attempts: 0,
+    };
+    current = run;
+    void captureRun(run);
+  }
+  return current.phase.kind === 'capturing' ? current.initial.promise : Promise.resolve(current.env);
+}
 
-    const captured = shell ? await captureUserEnv({ shell }) : undefined;
-    if (shell && !captured) {
-      logger.warn('could not resolve the login-shell environment; using the inherited environment', { shell });
-    }
-    // Inherited first: Electron's runtime vars and `STUDIO_*` survive under what the shell does not mention.
-    const env = captured ? mergeEnv(inherited, captured) : inherited;
-    if (generation === capturingGeneration) settled = env;
-    return env;
-  })();
-  return pending;
+export async function resolvedUserEnv(): Promise<Env> {
+  for (;;) {
+    await userEnv();
+    const run = current!;
+    const env = await run.completion.promise;
+    if (ownsRun(run)) return env;
+  }
+}
+
+export async function githubCliEnv(): Promise<Env> {
+  const base = await userEnv();
+  if (!isMac() || !isShellEnvFallback(base)) return base;
+  let env = githubFallbacks.get(base);
+  if (!env) {
+    env = mergeEnv(base);
+    env['PATH'] = [...new Set([...(env['PATH'] ?? '').split(':').filter(Boolean), '/opt/homebrew/bin', '/usr/local/bin'])].join(':');
+    fallbackEnvs.add(env);
+    githubFallbacks.set(base, env);
+  }
+  return env;
+}
+
+function supersedeRun(): void {
+  const run = current;
+  if (!run) return;
+  if (run.phase.kind === 'waiting') run.phase.cancel();
+  run.phase = { kind: 'superseded' };
+  run.controller.abort();
+  run.completion.resolve(run.env);
+  current = undefined;
 }
 
 export function refreshUserEnv(): Promise<Env> {
-  generation += 1;
-  pending = undefined;
+  supersedeRun();
   return userEnv();
 }
 
@@ -199,9 +306,14 @@ export function primeUserEnv(): void {
   void userEnv();
 }
 
-export function resetUserEnvForTests(capture: typeof captureShellEnv = captureShellEnv): void {
-  generation += 1;
-  pending = undefined;
+export function resetUserEnvForTests(
+  capture: typeof captureShellEnv = captureShellEnv,
+  clock: DeadlineClock = systemClock,
+  inherited: () => Env = () => mergeEnv(process.env),
+): void {
+  supersedeRun();
   settled = undefined;
   captureUserEnv = capture;
+  recoveryClock = clock;
+  readInheritedEnv = inherited;
 }

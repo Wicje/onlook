@@ -6,7 +6,8 @@ import { EventEmitter } from 'node:events';
 import { fromMainFrame, seatedTabs } from '../tabs/test-support.js';
 import { observeTabHealth } from '../tabs/observe-health.js';
 import type { TabHealth } from '../tabs/health.js';
-import { beginTelemetryQuit, showTelemetryRenderer, shutdownTelemetry, workspaceTelemetryProperties } from './index.js';
+import { beginTelemetryQuit, showTelemetryRenderer, shutdownTelemetry, workspaceTelemetryProperties, setTelemetryRendererWorkspace } from './index.js';
+import { notePreviewDiagnostics, resetPreviewDiagnostics } from './preview-diagnostics.js';
 import { abandonSetupForRenderer, checkSetupAbandoned, resetSetupTelemetryForTesting } from './setup-step.js';
 import { CANVAS_PAN_COUNTS, CHAT_TYPING_COUNTS, IPC_SEND, SLOW_INTERACTION_COUNTS, type RendererTelemetryEvent, type WorkspaceCreated } from '@studio/events';
 import { cleanupTempFixtures, makeWorkspaceRoot } from '@studio/fixtures';
@@ -86,6 +87,25 @@ describe('activation telemetry boundary (ONL-2686)', () => {
 
   const deadEnds = () => peekQueueForTesting().filter((row) => row.event === 'dead_end_shown');
 
+  it('carries a validated common server port into dead-end diagnostics and rejects invalid ports', () => {
+    setTelemetryRendererWorkspace(() => 'sample-workspace');
+    notePreviewDiagnostics('sample-workspace', { expected_port: 4100, actual_port: 4101, cause: 'process_exited', exit_code: 17 });
+    showTelemetryRenderer(1);
+    try {
+      const report = { event: 'activation_surface', properties: { surface: 'error_state', dead_end: { state: 'preview_failed', error_class: 'port_unreachable', cover: 'dead', server_port: 4100 } } } as const;
+      for (const server_port of [0, 65536, 1.5, '4100', null]) receiveRendererTelemetry({ ...report, properties: { ...report.properties, dead_end: { ...report.properties.dead_end, server_port } } } as unknown as RendererTelemetryEvent, 1);
+      expect(deadEnds()).toHaveLength(0);
+      receiveRendererTelemetry(report, 1);
+      expect(deadEnds().at(-1)?.properties).toMatchObject({ cause: 'process_exited', expected_port: 4100, actual_port: 4101, exit_code: 17, cover: 'dead' });
+      receiveRendererTelemetry({ ...report, properties: { ...report.properties, dead_end: { ...report.properties.dead_end, server_port: 4200 } } }, 1);
+      expect(deadEnds()).toHaveLength(2);
+      expect(deadEnds().at(-1)?.properties).toMatchObject({ cause: 'unknown', expected_port: null });
+    } finally {
+      setTelemetryRendererWorkspace(() => undefined);
+      resetPreviewDiagnostics();
+    }
+  });
+
   it('records only enumerated connector actions without server names or addresses', () => {
     receiveRendererTelemetry({ event: 'connector_action', properties: { action: 'open-plug', name: 'private server', url: 'https://private.local' } } as unknown as RendererTelemetryEvent, 1);
     receiveRendererTelemetry({ event: 'connector_action', properties: { action: 'open-add-menu', name: 'private server' } } as unknown as RendererTelemetryEvent, 1);
@@ -122,7 +142,7 @@ describe('activation telemetry boundary (ONL-2686)', () => {
   });
 
   it('rapid tab reveals attribute the actual covering renderer until the incoming frame presents', () => {
-    const makeTab = (id: number) => ({ id: `tab-${id}`, view: { webContents: Object.assign(new EventEmitter(), { id, ipc: new EventEmitter(), isDestroyed: () => false }), setVisible: () => {} } });
+    const makeTab = (id: number) => ({ id: `tab-${id}`, view: { webContents: Object.assign(new EventEmitter(), { id, ipc: new EventEmitter(), isDestroyed: () => false, capturePage: () => new Promise<never>(() => {}) }), setVisible: () => {} } });
     const first = makeTab(1);
     const second = makeTab(2);
     const third = makeTab(3);
@@ -131,6 +151,7 @@ describe('activation telemetry boundary (ONL-2686)', () => {
       visibleId: first.id,
       window: Object.assign(new EventEmitter(), { isDestroyed: () => false, contentView: { addChildView: () => {} } }),
       raiseChrome: () => {},
+      attach: () => {},
     });
     showTelemetryRenderer(1);
     receiveRendererTelemetry({ event: 'activation_surface', properties: { surface: 'canvas' } }, 1);
@@ -931,6 +952,16 @@ describe('receiveRendererTelemetry', () => {
       for (const key of ['account', 'branch', 'repo', 'worktreePath']) expect(captured[0]!.properties).not.toHaveProperty(key);
     });
 
+    it('keeps only enumerated Create PR failure classes', () => {
+      for (const failure_class of ['no-changes', 'push-refused', 'org-approval', 'sign-in', 'unknown', 'private error output']) {
+        receiveRendererTelemetry({ event: 'git_pill_outcome', properties: {
+          worktreePath: worktree, from_state: 'create-pr', to_state: 'create-pr', outcome: 'unchanged', duration_ms: 10, failure_class,
+        } } as unknown as RendererTelemetryEvent);
+      }
+      const events = peekQueueForTesting().filter((event) => event.event === 'git_pill_outcome');
+      expect(events.map((event) => event.properties['failure_class'])).toEqual(['no-changes', 'push-refused', 'org-approval', 'sign-in', 'unknown']);
+    });
+
     it('a queued press and the take-back that ends it both reach the queue (ONL-2379)', () => {
       receiveRendererTelemetry({
         event: 'git_pill_queued',
@@ -1115,9 +1146,21 @@ describe('receiveRendererException', () => {
     expect(JSON.stringify(sent)).not.toContain('/Users/');
   });
 
-  it('a report becomes one $exception owned by us, frames re-scrubbed, surface and mechanism kept', () => {
+  function enableExceptionTelemetry(): void {
     process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
     initTelemetry();
+  }
+
+  it('Windows renderer exceptions retain scrubbed stack frames and their process type', () => {
+    enableExceptionTelemetry();
+    receiveRendererException({ type: 'TypeError', value: 'failed at C:\\private\\project\\file.ts', surface: 'tab', mechanism: 'window-error', frames: [{ platform: 'web:javascript', filename: 'C:\\private\\Onlook\\resources\\app.asar\\out\\renderer\\index.js', function: 'render', lineno: 19, colno: 4, in_app: true }] });
+    const event = peekQueueForTesting().find((entry) => entry.event === '$exception');
+    expect(event?.properties).toMatchObject({ process_type: 'renderer', $exception_type: 'TypeError', $exception_list: [{ stacktrace: { frames: [{ filename: 'app://studio/out/renderer/index.js', lineno: 19, colno: 4 }] } }] });
+    expect(JSON.stringify(event)).not.toContain('private');
+  });
+
+  it('a report becomes one $exception owned by us, frames re-scrubbed, surface and mechanism kept', () => {
+    enableExceptionTelemetry();
     recordLinesForTesting();
     receiveRendererException({
       type: 'TypeError',
@@ -1136,6 +1179,7 @@ describe('receiveRendererException', () => {
     expect(props['mechanism']).toBe('window-error');
     expect(props['region']).toBe('chat');
     expect(props['subsystem']).toBe('renderer');
+    expect(props['process_type']).toBe('renderer');
     expect(JSON.stringify(props)).not.toContain('/Users/');
     expect((props['$exception_list'] as Array<{ stacktrace: { frames: Array<{ filename: string; platform: string }> } }>)[0]!.stacktrace.frames[0]).toMatchObject({
       filename: 'app://studio/renderer/index.js',
@@ -1465,9 +1509,12 @@ describe('the discover card measurements (ONL-2443)', () => {
       .map((event) => event.properties);
   }
 
-  it('update-screen measurements drop all renderer properties', () => {
+  beforeEach(() => {
     process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
     initTelemetry();
+  });
+
+  it('update-screen measurements drop all renderer properties', () => {
     for (const event of ['cloud_update_required_shown', 'cloud_update_download_clicked'] as const) {
       receiveRendererTelemetry({ event, properties: { path: '/private/project', message: 'private' } } as unknown as RendererTelemetryEvent);
       expect(captured(event)).toHaveLength(1);
@@ -1478,9 +1525,6 @@ describe('the discover card measurements (ONL-2443)', () => {
   });
 
   it('a display reaches capture carrying no property of its own', () => {
-    process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
-    initTelemetry();
-
     receiveRendererTelemetry({ event: 'discover_cta_shown', properties: {} });
 
     expect(captured('discover_cta_shown')).toHaveLength(1);
@@ -1490,8 +1534,6 @@ describe('the discover card measurements (ONL-2443)', () => {
   });
 
   it('artifact refresh carries only a valid count', () => {
-    process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
-    initTelemetry();
     receiveRendererTelemetry({event: 'artifact_refreshed', properties: {count: 1, title: 'Private'}} as unknown as RendererTelemetryEvent);
     receiveRendererTelemetry({event: 'artifact_refreshed', properties: {count: -1}});
     expect(captured('artifact_refreshed')).toHaveLength(1);
@@ -1500,9 +1542,6 @@ describe('the discover card measurements (ONL-2443)', () => {
   });
 
   it('export panel events carry counts and a known outcome only (ONL-2593)', () => {
-    process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
-    initTelemetry();
-
     receiveRendererTelemetry({ event: 'artifact_export_panel_opened', properties: { selected_count: 0 } });
     receiveRendererTelemetry({ event: 'artifact_export_batch', properties: { outcome: 'saved', artifact_count: 2, format_count: 2 } });
     receiveRendererTelemetry({ event: 'artifact_export_batch', properties: { outcome: 'bogus' as 'saved', artifact_count: 2, format_count: 2 } });
@@ -1511,9 +1550,6 @@ describe('the discover card measurements (ONL-2443)', () => {
   });
 
   it('a resolution reaches capture with the outcome that distinguishes a star from a dismissal', () => {
-    process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
-    initTelemetry();
-
     receiveRendererTelemetry({ event: 'discover_cta_resolved', properties: { outcome: 'starred' } });
     receiveRendererTelemetry({
       event: 'discover_cta_resolved',
@@ -1527,9 +1563,6 @@ describe('the discover card measurements (ONL-2443)', () => {
   });
 
   it('drops a resolution whose outcome is off the enum', () => {
-    process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
-    initTelemetry();
-
     receiveRendererTelemetry({
       event: 'discover_cta_resolved',
       properties: { outcome: 'ignored' },
@@ -1543,9 +1576,6 @@ describe('the discover card measurements (ONL-2443)', () => {
   });
 
   it('never carries the repository the card points at, on either event', () => {
-    process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
-    initTelemetry();
-
     receiveRendererTelemetry({
       event: 'discover_cta_shown',
       properties: { url: 'https://example.invalid/some/repo' },
@@ -1560,6 +1590,49 @@ describe('the discover card measurements (ONL-2443)', () => {
     expect(JSON.stringify([...captured('discover_cta_shown'), ...captured('discover_cta_resolved')])).not.toContain(
       'example.invalid',
     );
+  });
+});
+
+describe('the outside-agent setup steps (ONL-3472)', () => {
+  function captured(name: string): Record<string, unknown>[] {
+    return peekQueueForTesting()
+      .filter((event) => event.event === name)
+      .map((event) => event.properties);
+  }
+
+  beforeEach(() => {
+    process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
+    initTelemetry();
+  });
+
+  it("the Projects screen's card reports being shown and how it was answered, nothing else (ONL-3480)", () => {
+    receiveRendererTelemetry({ event: 'agent_setup_card_shown', properties: { url: 'https://example.invalid' } } as unknown as RendererTelemetryEvent);
+    receiveRendererTelemetry({ event: 'agent_setup_card_resolved', properties: { outcome: 'opened' } });
+    receiveRendererTelemetry({ event: 'agent_setup_card_resolved', properties: { outcome: 'dismissed' } });
+    receiveRendererTelemetry({ event: 'agent_setup_card_resolved', properties: { outcome: 'starred' } } as unknown as RendererTelemetryEvent);
+
+    expect(captured('agent_setup_card_shown')).toHaveLength(1);
+    expect(captured('agent_setup_card_shown')[0]!['url']).toBeUndefined();
+    expect(captured('agent_setup_card_resolved').map((props) => props['outcome'])).toEqual(['opened', 'dismissed']);
+  });
+
+  it('a step reaches capture with its closed fields only, and one off its lists is dropped', () => {
+    receiveRendererTelemetry({ event: 'outside_agent_setup_step', properties: { step: 'opened', entry_point: 'projects' } });
+    receiveRendererTelemetry({
+      event: 'outside_agent_setup_step',
+      properties: { step: 'config_failed', entry_point: 'onboarding', client_kind: 'codex', error_class: 'permission', path: '/private/.codex/config.toml' },
+    } as unknown as RendererTelemetryEvent);
+    receiveRendererTelemetry({ event: 'outside_agent_setup_step', properties: { step: 'connected', entry_point: 'settings', client_kind: 'cursor' } } as unknown as RendererTelemetryEvent);
+    receiveRendererTelemetry({ event: 'outside_agent_setup_step', properties: { step: 'finished', entry_point: 'projects' } } as unknown as RendererTelemetryEvent);
+    receiveRendererTelemetry({ event: 'outside_agent_setup_step', properties: { step: 'opened', entry_point: 'menu' } } as unknown as RendererTelemetryEvent);
+    receiveRendererTelemetry({ event: 'outside_agent_setup_step', properties: { step: 'config_failed', entry_point: 'onboarding', error_class: 'EACCES: /private' } } as unknown as RendererTelemetryEvent);
+
+    expect(captured('outside_agent_setup_step')).toEqual([
+      expect.objectContaining({ step: 'opened', entry_point: 'projects' }),
+      expect.objectContaining({ step: 'config_failed', entry_point: 'onboarding', client_kind: 'codex', error_class: 'permission' }),
+    ]);
+    expect(captured('outside_agent_setup_step')[0]!['client_kind']).toBeUndefined();
+    expect(JSON.stringify(captured('outside_agent_setup_step'))).not.toContain('/private');
   });
 });
 
@@ -1590,7 +1663,7 @@ describe('the perf events', () => {
 
     send('chat_typing_measured', { ...typing, text: 'typed words' });
     send('slow_interaction', { ...slow, path: '/Users/someone/repo' });
-    send('canvas_pan_measured', { ...pan, url: 'http://localhost:3000/secret' });
+    send('canvas_pan_measured', { ...pan, gpu_active_vendor_id: 'untrusted', gpu_high_performance_requested: 'untrusted', url: 'http://localhost:3000/secret' });
     send('code_opened', { method: 'selection', target: 'element', confidence: 'likely', file_path: '/Users/someone/repo/Row.tsx' });
 
     const [typed] = captured('chat_typing_measured');
@@ -1598,13 +1671,26 @@ describe('the perf events', () => {
     const [panned] = captured('canvas_pan_measured');
     const [opened] = captured('code_opened');
     expect(typed?.properties['chat_panel_keystrokes']).toBe(2);
-    expect(slowed?.properties['top_script']).toBe('message');
+    expect(slowed?.properties).not.toHaveProperty('top_script');
+    expect(slowed?.properties).not.toHaveProperty('top_script_ms');
     expect(slowed?.properties['other_tab_agent_busy']).toBe(true);
     expect(typed?.properties['other_tab_busy_keystrokes']).toBe(2);
     expect(typed?.properties['other_tab_busy_over_100']).toBe(2);
     expect(panned?.properties['gestures']).toBe(3);
+    expect(panned?.properties['gpu_info_phase']).toBe('idle');
+    expect(panned?.properties['gpu_active_vendor_id']).toBeNull();
+    expect(panned?.properties['gpu_high_performance_requested']).toBe(false);
+    expect(panned?.properties['zoom_p95_interval_ms']).toBe(3);
+    expect(panned?.properties['p50_interval_ms']).toBe(3);
+    expect(panned?.properties['p99_interval_ms']).toBe(3);
     expect(opened?.properties).toMatchObject({ method: 'selection', target: 'element', confidence: 'likely' });
     expect(['text', 'path', 'url', 'file_path'].filter((key) => [typed, slowed, panned, opened].some((event) => key in event!.properties))).toEqual([]);
+    const surfaces = ['tab', 'projects-nav', 'project-card', 'top-bar'];
+    for (const surface of surfaces) send('slow_interaction', { ...slow, surface, control_text: 'Project label' });
+    send('slow_interaction', { ...slow, surface: 'Project label' });
+    const events = captured('slow_interaction').slice(1);
+    expect(events.map(event => event.properties['surface'])).toEqual(surfaces);
+    expect(events.every(event => !('control_text' in event.properties))).toBe(true);
   });
 
   it('drops one with a value that is not a count, a label outside its set, or nothing measured', () => {
@@ -1614,7 +1700,6 @@ describe('the perf events', () => {
     send('chat_typing_measured', { ...typing, chat_panel_max_ms: 1.5 });
     send('chat_typing_measured', { ...typing, chat_panel_keystrokes: 0 });
     send('slow_interaction', { ...slow, surface: 'terminal' });
-    send('slow_interaction', { ...slow, top_script: 'file:///Users/someone/app.js' });
     send('slow_interaction', { ...slow, agent_busy: 'yes' });
     send('slow_interaction', { ...slow, other_tab_agent_busy: 'yes' });
     send('slow_interaction', { ...slow, other_tab_agent_busy: undefined });

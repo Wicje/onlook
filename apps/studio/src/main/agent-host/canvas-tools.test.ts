@@ -45,7 +45,6 @@ const node = {
 };
 
 const landed: FrameOutcome = { ok: true, node };
-const noSetup = async (): Promise<{ ok: false; reason: string }> => ({ ok: false, reason: 'no setup expected' });
 const declined: FrameOutcome = { ok: false, reason: 'no frame "ghost" on this canvas' };
 
 const say = async (
@@ -467,22 +466,61 @@ describe('a sink that said no is an error result (ONL-2304)', () => {
 
   it('capture_frame: a refused capture carries isError and the reason; a capture does not', async () => {
     const refused = await outcome(
-      captureFrameTool(async () => ({ ok: false, reason: 'the page did not respond in time' }), noSetup),
+      captureFrameTool(async () => ({ ok: false, reason: 'the page did not respond in time' })),
       { frame_id: 'frame-1' },
     );
     expect(refused.isError).toBe(true);
     expect(JSON.stringify(refused.content)).toContain('did not respond');
 
-    const shot = await outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD' }), noSetup), { frame_id: 'frame-1' });
+    const shot = await outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD' })), { frame_id: 'frame-1' });
     expect(shot.isError).toBeUndefined();
     expect(shot.content[0]?.type).toBe('image');
+  });
+
+  it('labels an off-page screenshot as a fresh load rather than live Frame state', async () => {
+    const shot = await outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD', source: 'fresh-page' })), { frame_id: 'frame-1' });
+    expect(shot.isError).toBeUndefined();
+    expect(JSON.stringify(shot.content)).toContain('Fresh load of the saved URL');
+    expect(JSON.stringify(shot.content)).toContain('not its previous live state');
+    const live = await outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD' })), { frame_id: 'frame-1' });
+    expect(JSON.stringify(live.content)).not.toContain('Fresh load');
+  });
+
+  it('says why a fresh load stood in for a Frame Onlook was not drawing (ONL-3479)', async () => {
+    const because = "Onlook's window is minimized, so Chromium is not drawing the Frame.";
+    const shot = await outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD', source: 'fresh-page', freshBecause: because })), { frame_id: 'frame-1' });
+    expect(JSON.stringify(shot.content)).toContain(because);
+    expect(JSON.stringify(shot.content)).toContain('not its previous live state');
+  });
+
+  it('hands the turn’s cancel signal to the capture (ONL-3400)', async () => {
+    const turn = new AbortController();
+    let seen: AbortSignal | undefined;
+    const definition = captureFrameTool(async ({ signal }) => { seen = signal; return { ok: true, pngBase64: 'QUJD' }; });
+    await definition.handler({ frame_id: 'frame-1' } as never, { signal: turn.signal } as never);
+    expect(seen).toBe(turn.signal);
+    expect(seen?.aborted).toBe(false);
+    turn.abort();
+    expect(seen?.aborted).toBe(true);
+    await outcome(definition, { frame_id: 'frame-1' });
+    expect(seen).toBeUndefined();
+  });
+
+  it('does not capture off-page when a setup script cannot run', async () => {
+    const result = await outcome(captureFrameTool(async ({ mode, setupScript }) => {
+      expect(mode).toBe('live-only');
+      expect(setupScript).toBe('scrollTo(0, 100)');
+      return { ok: false, reason: 'Live reads, evaluation and setup scripts are unavailable off-page. Use capture_frame without setup_script for a fresh screenshot.' };
+    }), { frame_id: 'frame-1', setup_script: 'scrollTo(0, 100)' });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('without setup_script');
   });
 
   it('capture_frame tells the agent what the user sees over the frame, on a capture and on a refusal (ONL-2960)', async () => {
     const text = (result: { content: { type: string; text?: string }[] }): string =>
       result.content.flatMap((part) => (part.type === 'text' && part.text !== undefined ? [part.text] : [])).join(' ');
-    const shot = (shown?: FrameShown) => outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD', ...(shown ? { shown } : {}) }), noSetup), { frame_id: 'frame-1' });
-    const refusal = (shown?: FrameShown) => outcome(captureFrameTool(async () => ({ ok: false, reason: 'no guest', ...(shown ? { shown } : {}) }), noSetup), { frame_id: 'frame-1' });
+    const shot = (shown?: FrameShown) => outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD', ...(shown ? { shown } : {}) })), { frame_id: 'frame-1' });
+    const refusal = (shown?: FrameShown) => outcome(captureFrameTool(async () => ({ ok: false, reason: 'no guest', ...(shown ? { shown } : {}) })), { frame_id: 'frame-1' });
 
     expect(text(await shot({ kind: 'quote', quote: 'A bakery site' }))).toContain(CLEAR_FRAME_QUOTE_TOOL_NAME);
     expect(text(await shot({ kind: 'page' }))).toBe(text(await shot()));
@@ -492,51 +530,45 @@ describe('a sink that said no is an error result (ONL-2304)', () => {
 
   it('capture_frame with covers off names only what main draws: no quote and no cover', async () => {
     const said = async (shown: FrameShown): Promise<string> => {
-      const result: { content: { type: string; text?: string }[] } = await outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD', shown }), noSetup, false), { frame_id: 'frame-1' });
+      const result: { content: { type: string; text?: string }[] } = await outcome(captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD', shown }), false), { frame_id: 'frame-1' });
       return result.content.flatMap((part) => (part.type === 'text' && part.text !== undefined ? [part.text] : [])).join(' ');
     };
     const every: FrameShown[] = [
-      { kind: 'quote', quote: 'A bakery site' }, { kind: 'loading' }, { kind: 'starting' }, { kind: 'load-failed' }, { kind: 'unreachable' },
+      { kind: 'quote', quote: 'A bakery site' }, { kind: 'loading' }, { kind: 'starting' }, { kind: 'load-failed' }, { kind: 'unreachable' }, { kind: 'crashed' },
       ...(['non-started', 'dead', 'users-own', 'occupied', 'container'] as const).map((cover): FrameShown => ({ kind: 'cover', cover })),
     ];
     for (const shown of every) expect({ shown, said: /cover|quote/i.test(await said(shown)) }).toEqual({ shown, said: false });
     expect(await said({ kind: 'cover', cover: 'dead' })).toContain('notice');
   });
 
-  it('capture_frame runs its setup script in the frame, then captures, in one call', async () => {
+  it('capture_frame delegates setup and capture to one operation', async () => {
     const steps: string[] = [];
     const shot = await outcome(
       captureFrameTool(
-        async ({ frameId }) => {
+        async ({ frameId, mode, setupScript }) => {
+          expect(mode).toBe('live-only');
+          expect(setupScript).toBe('pause()');
           steps.push(`capture ${frameId}`);
-          return { ok: true, pngBase64: 'QUJD' };
-        },
-        async ({ frameId, script }) => {
-          steps.push(`setup ${frameId} ${script}`);
-          return { ok: true, value: '"paused"' };
+          return { ok: true, pngBase64: 'QUJD', setup: { ok: true, value: '"paused"' } };
         },
       ),
       { frame_id: 'frame-1', setup_script: 'pause()' },
     );
-    expect(steps).toEqual(['setup frame-1 pause()', 'capture frame-1']);
+    expect(steps).toEqual(['capture frame-1']);
     expect(shot.isError).toBeUndefined();
     expect(shot.content[0]?.type).toBe('image');
     expect(JSON.stringify(shot.content)).toContain('paused');
   });
 
   it('capture_frame takes no picture when its setup script fails, and says why', async () => {
-    let captured = false;
     const refused = await outcome(
       captureFrameTool(
         async () => {
-          captured = true;
-          return { ok: true, pngBase64: 'QUJD' };
+          return { ok: false, reason: 'setup failed', setup: { ok: false, reason: 'the script threw in the page: boom' } };
         },
-        async () => ({ ok: false, reason: 'the script threw in the page: boom' }),
       ),
       { frame_id: 'frame-1', setup_script: 'boom()' },
     );
-    expect(captured).toBe(false);
     expect(refused.isError).toBe(true);
     expect(JSON.stringify(refused.content)).toContain('boom');
   });
@@ -551,8 +583,8 @@ describe('a sink that said no is an error result (ONL-2304)', () => {
     const shot = await outcome(
       captureFrameTool(async () => {
         captured = true;
-        return { ok: true, pngBase64: 'QUJD' };
-      }, navigated),
+        return { ok: true, pngBase64: 'QUJD', setup: await navigated() };
+      }),
       { frame_id: 'frame-1', setup_script: 'location.reload(); await wait()' },
     );
     expect(captured).toBe(true);
@@ -561,15 +593,13 @@ describe('a sink that said no is an error result (ONL-2304)', () => {
   });
 
   it('capture_frame without a setup script never runs one', async () => {
-    let ran = false;
     await outcome(
-      captureFrameTool(async () => ({ ok: true, pngBase64: 'QUJD' }), async () => {
-        ran = true;
-        return { ok: true, value: 'null' };
+      captureFrameTool(async (request) => {
+        expect(request.setupScript).toBeUndefined();
+        return { ok: true, pngBase64: 'QUJD' };
       }),
       { frame_id: 'frame-1' },
     );
-    expect(ran).toBe(false);
   });
 
   it('evaluate_in_frame and the frame verbs answer the same way (inverse: a landed verb carries none)', async () => {
@@ -631,6 +661,13 @@ describe('the page verbs at the tool seam (ONL-2488)', () => {
       isError: answered.isError === true,
     };
   };
+
+  it('create_page is described as requiring an explicit request for a new canvas page', () => {
+    const definition = createPageTool(async () => minted);
+    expect(definition.description).toContain('only when the user explicitly asks for a new canvas page');
+    expect(definition.description).toContain('Keep new work on the current canvas page by default');
+    expect(definition.description).not.toContain('rather than crowding what is already on screen');
+  });
 
   it('create_page hands the name over and answers with the minted page, id and name', async () => {
     const asked: unknown[] = [];

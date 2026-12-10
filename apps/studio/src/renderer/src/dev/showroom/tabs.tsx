@@ -1,13 +1,16 @@
 import { useRef, useState } from 'react';
-import { IDLE_UPDATE_STATE, MAX_PROJECT_TABS, PANEL_DEFAULTS, type UpdateState } from '@studio/events';
+import { GIT_PILL_SHIPPED_DEFAULTS, IDLE_UPDATE_STATE, MAX_PROJECT_TABS, PANEL_DEFAULTS, type UpdateState } from '@studio/events';
+import { MEASUREMENT_FIXTURES, row } from '@studio/git-ui/measurement-fixtures';
 
 import { REGION } from '../../layout.js';
 import { ParkedScreen } from '../../ParkedScreen.js';
 import { UpdatePillView } from '../../chrome/UpdatePill.js';
+import { TabRecovery } from '../../chrome/TabRecovery.js';
 import { TAB_HEIGHT } from '../../chrome/tabs/geometry.js';
 import { TabStrip, type TabStripProps } from '../../chrome/tabs/TabStrip.js';
+import { TabPreviewCard } from '../../chrome/tabs/TabPreviewCard.js';
 import type { StudioTab } from '../../chrome/tabs/Tab.js';
-import { noop, type Category, type Gallery } from './Showroom.js';
+import { Focused, noop, type Category, type Gallery } from './Showroom.js';
 
 const ACTIVE_NAME = 'Website refresh 2026 – making';
 const WORKING_NAME = 'ONL-1543 - Expand the chat to';
@@ -110,6 +113,44 @@ function MenuSwapStrip(): React.JSX.Element {
 }
 
 const CATEGORIES: Category[] = [
+  {
+    id: 'recovery',
+    title: 'A tab that could not start',
+    stories: (['retrying', 'failed', 'hover', 'focus'] as const).map((state) => ({
+      id: `tabs-recovery-${state}`,
+      title: state,
+      render: () => {
+        const surface = <div style={{ width: 800, height: 420 }}><TabRecovery phase={state === 'retrying' ? 'retrying' : 'failed'} onReload={noop} /></div>;
+        return state === 'hover' || state === 'focus' ? <Focused selector="[data-testid='tab-recovery-reload']" hover={state === 'hover'}>{surface}</Focused> : surface;
+      },
+    })),
+  },
+  {
+    id: 'tab-previews',
+    title: 'Tab hover previews',
+    stories: [
+      ...(['create-pr', 'upload-changes', 'checks-running', 'local-only'] as const).map((state) => ({
+        id: `tabs-preview-${state}`,
+        title: state,
+        render: () => (
+          <div style={{ width: 280, height: 240, transform: 'translateZ(0)' }}>
+            <TabPreviewCard name="Project" left={8} now={0} preview={{ git: {
+              row: row(MEASUREMENT_FIXTURES[state]), defaults: GIT_PILL_SHIPPED_DEFAULTS,
+            } }} />
+          </div>
+        ),
+      })),
+      {
+        id: 'tabs-preview-no-snapshot',
+        title: 'No snapshot',
+        render: () => (
+          <div style={{ width: 280, height: 240, transform: 'translateZ(0)' }}>
+            <TabPreviewCard name="Project" left={8} now={0} preview={{}} />
+          </div>
+        ),
+      },
+    ],
+  },
   {
     id: 'health',
     title: 'Health — a view that died (ONL-2352)',
@@ -283,7 +324,7 @@ function BandMock({ update }: { update: UpdateState }): React.JSX.Element {
     >
       <div style={{ width: 52, height: 12, flex: '0 0 auto', background: 'var(--color-border)' }} />
       <div style={{ width: 32, height: 32, flex: '0 0 auto', background: 'var(--color-border)' }} />
-      <UpdatePillView state={update} onRestart={noop} />
+      <UpdatePillView state={update} onRestart={noop} onRetry={noop} />
       <TabStrip canCreate tabs={MANY} activeTabId="t1" onSelect={noop} onClose={noop} onNew={noop} onRename={noop} testId="tab-strip-band" />
       <div data-testid="band-spacer" style={{ flex: '1 0 0', minWidth: 0, alignSelf: 'stretch' }} />
       <div style={{ width: 32, height: 32, flex: '0 0 auto', background: 'var(--color-border)' }} />

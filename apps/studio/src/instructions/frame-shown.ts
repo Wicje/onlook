@@ -9,17 +9,22 @@ const SERVER_WORDS: Record<FrameServerCover, string> = {
 };
 
 /** What the user sees over or instead of a frame's page, for the agent's capture; `covers` is the `frame-covers` flag, and off it names main's notices (ONL-2960). */
-export function frameShownWords(shown: FrameShown | undefined, clearQuoteTool: string, covers: boolean): string | undefined {
+export function frameShownWords(shown: FrameShown | undefined, clearQuoteTool: string | undefined, covers: boolean): string | undefined {
   switch (shown?.kind) {
     case undefined:
     case 'page':
       return undefined;
     case 'quote':
-      return covers ? `The user sees your quote over this frame, not the page. ${clearQuoteTool} removes it.` : undefined;
+      if (!covers) return undefined;
+      return clearQuoteTool === undefined
+        ? 'The user sees a quote over this frame, not the page.'
+        : `The user sees your quote over this frame, not the page. ${clearQuoteTool} removes it.`;
     case 'cover':
       return `The user sees ${covers ? 'a cover' : 'a notice'} instead of this page: ${SERVER_WORDS[shown.cover]}`;
     case 'load-failed':
       return 'The user sees a notice that this page failed to load, instead of the page.';
+    case 'crashed':
+      return 'The user sees a notice that this page crashed, not that its server stopped. Restart opens the page again.';
     case 'unreachable':
       return 'The user sees a notice that this page is not answering, instead of the page.';
     case 'loading':

@@ -18,6 +18,7 @@ import {
   GlyphLoadingCircle,
 } from '../icons/glyphs.js';
 import { PANEL_SURFACE } from '../panels/surface.js';
+import { CANVAS_TOOLBAR } from '../layout.js';
 import { type CanvasTool } from './store.js';
 import { ToolPreviewPopover } from './toolPreview/ToolPreviewPopover.jsx';
 import { useToolPreview } from './toolPreview/useToolPreview.js';
@@ -56,6 +57,10 @@ export interface CanvasToolbarProps {
   hasSectionTool?: boolean;
   /** Off while an import's setup runs: the Left Rail's foot says where it is (ONL-2961). */
   hasRunControl?: boolean;
+  /** Only the Onlook Agent fills an Artifact, so a Project shown in place has no Artifact tool (ONL-3462). */
+  hasArtifactTool?: boolean;
+  /** A Project shown in place runs its own server, so a Start that can do nothing there shows no preview (ONL-3462). */
+  isOwnServer?: boolean;
 }
 
 /**
@@ -73,10 +78,10 @@ const RUN_PADDING_START = 9;
 
 const SURFACE = {
   isolation: 'isolate',
-  border: '0.5px solid var(--color-border)',
+  border: `${String(CANVAS_TOOLBAR.borderWidth)}px solid var(--color-border)`,
   borderRadius: 'var(--radius-container)',
   boxShadow: 'var(--shadow-med)',
-  padding: 'var(--spacing-1)',
+  padding: CANVAS_TOOLBAR.padding,
 } as const;
 
 /**
@@ -124,7 +129,7 @@ const RUN_SPINNER = {
  * both to the one prop — so each control takes `lg` and pins the height back to
  * the `md` token. Dropping the pin makes every control 4px taller.
  */
-const CONTROL_HEIGHT = 'var(--size-element-md)';
+const CONTROL_HEIGHT = CANVAS_TOOLBAR.controlHeight;
 
 /** The tool chip's and the run button's raised fill is the theme's, re-pointed per component in `studioTheme.ts`: a root-level re-point of `--color-overlay-pressed` is shadowed by the theme's `@scope`d block. */
 
@@ -186,6 +191,8 @@ export function CanvasToolbar({
   hasFrames = true,
   hasSectionTool = false,
   hasRunControl = true,
+  hasArtifactTool = true,
+  isOwnServer = false,
 }: CanvasToolbarProps): React.JSX.Element {
   // Derived once so the variant, the glyph and the label cannot come apart.
   const isRunning = state === 'running';
@@ -200,10 +207,11 @@ export function CanvasToolbar({
         : t('canvas.run.start');
 
   const preview = useToolPreview();
+  const { rootRef } = preview;
 
   return (
     <HStack
-      ref={preview.rootRef}
+      ref={rootRef}
       onPointerOver={preview.onEnter}
       onPointerLeave={preview.onLeave}
       onPointerDownCapture={preview.onPointerDown}
@@ -305,7 +313,7 @@ export function CanvasToolbar({
           </span>
           {/* Drawn to a size, so an armed mode like the Window tool rather than the image's
               click-to-place; left of Start, as the Designs section shows (ONL-2568). */}
-          <span data-preview="artifact" style={PREVIEW_SLOT}>
+          {hasArtifactTool && <span data-preview="artifact" style={PREVIEW_SLOT}>
             <ToggleButton
               value="artifact"
               label={t('canvas.tool.artifact')}
@@ -313,7 +321,7 @@ export function CanvasToolbar({
               icon={<GlyphArtifact size={GLYPH} color="inherit" />}
               style={{ height: CONTROL_HEIGHT }}
             />
-          </span>
+          </span>}
         </Collapse>
       </ToggleButtonGroup>
 
@@ -335,7 +343,7 @@ export function CanvasToolbar({
 
       <Collapse isHidden={!hasRunControl}>
         <Button
-          variant={isEngaged ? 'secondary' : 'primary'}
+          variant="secondary"
           size="lg"
           label={runLabel}
           /* The transitional states shimmer their label. `children` overrides only
@@ -376,7 +384,7 @@ export function CanvasToolbar({
           aria-busy={isPending || undefined}
           isDisabled={!isRunEnabled}
           data-testid="canvas-run"
-          data-preview="run"
+          data-preview={isOwnServer && !isRunEnabled ? undefined : 'run'}
           // The state as an ATTRIBUTE: every rendered string here is translatable,
           // so no label is a stable handle for an assertion.
           data-run-state={state}
@@ -391,6 +399,7 @@ export function CanvasToolbar({
             width: RUN_WIDTH,
             height: CONTROL_HEIGHT,
             paddingInlineStart: RUN_PADDING_START,
+            transition: 'none',
             ...(isEngaged
               ? { color: 'var(--color-icon-primary)' }
               : {

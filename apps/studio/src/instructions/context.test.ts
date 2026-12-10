@@ -22,14 +22,48 @@ const workspace: WelcomeProject = {
   baseBranch: 'main',
 };
 
+describe('canvas page creation (ONL-3092)', () => {
+  for (const harness of ['claude', 'codex'] as const) {
+    for (const context of [{ harness }, { harness, history: 'none' as const }]) {
+      it(`keeps ${harness} on the current canvas page unless the user explicitly asks for a new one${context.history === 'none' ? ' without Git' : ''}`, () => {
+        const text = briefing(workspace, context);
+        expect(text).toContain('Keep new work on the current canvas page by default');
+        expect(text).toContain('call `list_pages` to identify the current canvas page, even when it is empty');
+        expect(text).toContain('explicitly pass that page’s id to the create tool');
+        expect(text).toContain('move only the new copy to the requested page');
+        expect(text).toContain('Use `beside` only for an object on the destination canvas page');
+        expect(text).toContain('Use `create_page` only when the user explicitly asks for a new canvas page');
+        expect(text).toContain('A new site route, design, or variant is not a request for a new canvas page');
+        expect(text).not.toContain('rather than crowded onto what is already on screen');
+      });
+    }
+  }
+});
+
+it('keeps history-free projects editable and asks for Git only after an explicit publishing or GitHub request', () => {
+  for (const harness of ['claude', 'codex'] as const) {
+    const text = briefing(workspace, { harness, history: 'none' });
+    expect(text).toContain('Editing and the preview do not require Git');
+    expect(text).toContain('unless the user asks to publish or connect GitHub');
+    expect(text).toContain('Never install developer tools without their permission');
+    expect(text).not.toContain('This is a git worktree');
+    expect(text).not.toContain('on branch');
+    expect(briefing(workspace, { harness })).toContain('This is a git worktree');
+  }
+});
+
 describe('structured project file removal', () => {
   for (const harness of ['claude', 'codex'] as const) {
     it(`requires ${harness} to use the owned deletion tool rather than shell removal`, () => {
       const text = briefing(workspace, { harness });
-      expect(text).toContain('For every project file removal, use `delete_project_file` with the file path, never Bash');
+      expect(text).toContain('For every project file removal, use `delete_project_file` with `paths` listing all files for one choice in one call, never Bash');
       expect(text).toContain('`rm`, or another shell command');
       expect(text).toContain('changed-files list');
-      expect(text).toContain('Normal destructive permission approval still applies.');
+      expect(text).toContain('A multi-file call asks for one approval listing every path.');
+      expect(text).toContain('Use `path` for a single file.');
+      expect(text).toContain('A batch accepts at most 50 files; split larger batches.');
+      expect(text).toContain('A folder the deletion leaves empty is removed with its last file, so recreate it before writing there again.');
+      expect(text).toContain('Multi-file calls need explicit approval, even for files you created. No batch approval is remembered.');
     });
   }
 });
@@ -116,7 +150,7 @@ describe('the tools the instructions name', () => {
   });
   it('names only tools Studio registers, or a harness question tool', () => {
     const registered = new Set([
-      ...studioToolDefinitions({ ...inertToolSinks(), onDeleteProjectFile: () => ({ ok: false, reason: 'inert' }) }).map((definition) => definition.name),
+      ...studioToolDefinitions({ ...inertToolSinks(), onDeleteProjectFile: (paths) => ({ ok: false, deleted: [], notDeleted: paths.map((path) => ({ path, reason: 'inert' })) }) }).map((definition) => definition.name),
       ...(['claude', 'codex'] as const).flatMap((harness) => askMethod(harness).tool ?? []),
     ]);
     const found: Omit<DetectionBriefing, 'harness'> = {
@@ -190,5 +224,28 @@ describe('building a page into a frame already on the canvas (ONL-2960)', () => 
 
   it('says nothing when the caller leaves it out', () => {
     expect(paragraph(briefing(workspace))).toBe('');
+  });
+});
+
+describe('a Project shown in place (ONL-3462)', () => {
+  const inPlace: WelcomeProject = { sourceRepoName: 'site', workspaceName: 'site', branchName: 'main', baseBranch: 'main' };
+
+  for (const harness of ['claude', 'codex'] as const) {
+    it(`tells ${harness} the folder is the person's own and shared, and never to start a server or move its Git state`, () => {
+      const text = briefing(inPlace, { harness, placement: 'in-place', starter: { paragraph: 'starter paragraph' } }) ?? '';
+      for (const said of ["the person's own folder", 'Another agent may be editing these same files', 'Do not switch branches, stash, reset, clean or discard changes you did not make']) {
+        expect({ said, found: text.includes(said) }).toEqual({ said, found: true });
+      }
+      for (const unsaid of ['isolated copy', 'worktree', 'this copy', 'press Start', 'server_running', 'get_project_setup', 'Which app should I start?', 'start your own on a free port', 'starter paragraph']) {
+        expect({ unsaid, found: text.includes(unsaid) }).toEqual({ unsaid, found: false });
+      }
+    });
+  }
+
+  it('tells Claude that Onlook asks before those commands there, and Codex nothing it does not hold', () => {
+    const asks = 'In this folder Onlook also asks the user before';
+    expect(briefing(inPlace, { harness: 'claude', placement: 'in-place' })).toContain(asks);
+    expect(briefing(inPlace, { harness: 'codex', placement: 'in-place' })).not.toContain(asks);
+    expect(briefing(inPlace, { harness: 'claude' })).not.toContain(asks);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import type { WebContentsView } from 'electron';
 import { TabActivation } from './activation.js';
 import { TabBook } from './book.js';
+import { observeAgentBringingTab, observePersonSwitchingTab } from './signals.js';
 import type { TabPresence } from './presence.js';
 import type { TabPresentation } from './presentation.js';
 import type { Owned, Tab } from './tab.js';
@@ -30,9 +31,9 @@ function rig() {
     present: () => { log.push(`present:selected=${String(book.selectedId)}`); },
     dropCover: () => { log.push('drop-cover'); },
     warm: (tab: Tab) => { log.push(`warm:${tab.id}`); return tab; },
-    showLoading: (tab: Tab) => { log.push(`show-loading:${tab.id}`); },
     forgetWarm: (tab: Tab) => { log.push(`forget-warm:${tab.id}`); },
     assign: (tab: Tab) => { log.push(`assign:${tab.id}`); },
+    promoteRestored: () => false,
     requestFirstPaint: (tab: Tab) => { requested.push(tab.id); },
   } as unknown as TabPresentation;
   const presence = {
@@ -74,22 +75,22 @@ describe('a press on a Tab', () => {
 
   it('on the Tab already selected asks for its frame again and changes nothing else (ONL-3121)', () => {
     const { book, activation, log, requested, enter, view } = rig();
-    enter({ id: 'a', isWorking: false, view: view(2), firstPaint: { kind: 'loading', run: 1, ready: true } });
+    enter({ id: 'a', isWorking: false, view: view(2) });
     book.select('a');
     activation.activate('a');
     expect(log).toEqual(['pressed:a', 'present:selected=a']);
     expect(requested).toEqual(['a']);
   });
 
-  it('shows a held-back Tab\'s loading ground at once when its wait is already past holding it back', () => {
+  it('reconciles a watched Tab without exposing its loading ground', () => {
     const { book, activation, log, requested, enter, view } = rig();
     enter({ id: 'home', isWorking: false, view: view(1) });
-    enter({ id: 'a', isWorking: false, view: view(2), firstPaint: { kind: 'loading', run: 1, ready: true } });
+    enter({ id: 'a', isWorking: false, view: view(2), firstPaint: { kind: 'waiting', run: 1 } });
     book.select('home');
     activation.activate('a');
-    expect(log).toContain('show-loading:a');
-    expect(log.some((line) => line.startsWith('present'))).toBe(false);
-    expect(requested).toEqual(['a']);
+    expect(log).not.toContain('reveal:a');
+    expect(log).toContain('present:selected=a');
+    expect(requested).toEqual([]);
   });
 
   it('acknowledges `done` in the record (ONL-2364)', () => {
@@ -125,6 +126,20 @@ describe('a press on a sleeping Tab', () => {
     expect(log.at(-1)).toBe('shown:hotkey_jump');
   });
 
+  it("the person's press still lands when an agent brings another Tab forward while it wakes", async () => {
+    const { book, activation, enter, view, resumed } = rig();
+    enter({ id: 'home', isWorking: false, view: view(1) });
+    enter({ id: 'a', workspacePath: '/p/a', isWorking: false, view: view(2), idle: idle() });
+    enter({ id: 'b', workspacePath: '/p/b', isWorking: false, view: view(3) });
+    book.select('home');
+    activation.activate('a', 'click');
+    activation.activate('b', 'agent');
+    expect(book.selectedId).toBe('home');
+    resumed().resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(book.selectedId).toBe('a');
+  });
+
   it('is dropped when another press came while it was waking', async () => {
     const { book, activation, log, enter, view, resumed } = rig();
     enter({ id: 'home', isWorking: false, view: view(1) });
@@ -158,5 +173,65 @@ describe('a press on a sleeping Tab', () => {
     expect(log).not.toContain('teardown:b');
     expect(book.selectedId).toBe('a');
     expect(busy.idle).toBeDefined();
+  });
+
+  it("holds an agent's reveal only while the person's wake is still under way: not once its Tab closed, nor after the wake failed", async () => {
+    const { book, activation, enter, view, resumed } = rig();
+    enter({ id: 'home', isWorking: false, view: view(1) });
+    enter({ id: 'a', workspacePath: '/p/a', isWorking: false, view: view(2), idle: idle() });
+    const busy = enter({ id: 'b', workspacePath: '/p/b', isWorking: true, view: view(3), idle: idle() });
+    enter({ id: 'c', workspacePath: '/p/c', isWorking: false, view: view(4) });
+    book.select('home');
+    activation.activate('a', 'click');
+    expect(activation.holdsAgentReveals).toBe(true);
+    activation.activate('c', 'agent');
+    expect(book.selectedId).toBe('home');
+    book.remove('a');
+    resumed().resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(activation.holdsAgentReveals).toBe(false);
+    activation.activate('c', 'agent');
+    expect(book.selectedId).toBe('c');
+    activation.activate('b', 'click');
+    resumed().reject(new Error('CDP refused'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(busy.idle).toBeDefined();
+    expect(activation.holdsAgentReveals).toBe(false);
+    activation.activate('home', 'click');
+    activation.activate('c', 'agent');
+    expect(book.selectedId).toBe('c');
+  });
+
+  it('says when anything but an agent brings a Tab forward: a press, a chord, a new or a closed Tab', () => {
+    const { book, activation, enter, view } = rig();
+    let switched = 0;
+    observePersonSwitchingTab(() => {
+      switched += 1;
+    });
+    enter({ id: 'a', workspacePath: '/p/a', isWorking: false, view: view(2) });
+    enter({ id: 'b', workspacePath: '/p/b', isWorking: false, view: view(3) });
+    book.select('a');
+    activation.activate('b', 'agent');
+    expect(switched).toBe(0);
+    activation.activate('a', 'click');
+    activation.activate('b', 'tab_created');
+    activation.activate('a', 'tab_closed');
+    observePersonSwitchingTab(undefined);
+    expect(switched).toBe(3);
+  });
+
+  it("says when an agent's reveal brings a Tab forward, and not for a press", () => {
+    const { book, activation, enter, view } = rig();
+    let brought = 0;
+    observeAgentBringingTab(() => {
+      brought += 1;
+    });
+    enter({ id: 'a', workspacePath: '/p/a', isWorking: false, view: view(2) });
+    enter({ id: 'b', workspacePath: '/p/b', isWorking: false, view: view(3) });
+    book.select('a');
+    activation.activate('b', 'agent');
+    activation.activate('a', 'click');
+    observeAgentBringingTab(undefined);
+    expect(brought).toBe(1);
   });
 });

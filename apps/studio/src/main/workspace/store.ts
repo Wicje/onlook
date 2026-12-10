@@ -1,23 +1,61 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { app } from 'electron';
-import type {
-  DisplayNameSource,
-  HarnessId,
-  HeldOrigin,
-  ProjectSummary,
-  WorkspaceCreated,
-  WorkspaceOrigin,
-  WorkspaceSummary,
+import {
+  isInPlaceWorkspace,
+  type DisplayNameSource,
+  type HarnessId,
+  type HeldOrigin,
+  type ProjectSummary,
+  type WorkspaceCreated,
+  type WorkspaceOrigin,
+  type WorkspaceSummary,
 } from '@studio/events';
 import { t } from '@studio/i18n';
 import { canonicalPath, pathSpellings } from '../lib/canonical-path.js';
+import { canWriteStateFile } from '../state/file.js';
 import { defineDomain } from '../state/store.js';
 import { repoIdentityDirName } from './naming.js';
 import { heldBy } from './candidate.js';
 import { chosenProjectsFolder } from './root.js';
 import { reopenRemovedState } from './removed-state.js';
+import { STARTER_SERVER_FILE } from '../starter/scaffold.js';
 import { devSwitches } from '../env/dev-switches.js';
+import { wslProject, wslWorktreePath, wslWorktreeRoot } from '../env/wsl.js';
+
+const availability = new Map<string, boolean>();
+let availabilityRun: { phase: 'idle' | 'refreshing'; version: number } = { phase: 'idle', version: 0 };
+
+function invalidateAvailability(): void {
+  availabilityRun = { phase: 'idle', version: availabilityRun.version + 1 };
+}
+
+function cachedExists(path: string): boolean {
+  const cached = availability.get(path);
+  if (cached !== undefined) return cached;
+  const exists = existsSync(path);
+  availability.set(path, exists);
+  return exists;
+}
+
+export async function refreshWorkspaceAvailability(probe: (path: string) => Promise<boolean> = (path) => access(path).then(() => true, () => false)): Promise<boolean> {
+  const run = { phase: 'refreshing' as const, version: availabilityRun.version + 1 };
+  availabilityRun = run;
+  const paths = new Set(Object.values(domain.read().workspaces).flatMap(record => [record.workspacePath, record.sourcePath, record.sourceRepoRoot]));
+  let results: (readonly [string, boolean])[];
+  try { results = await Promise.all([...paths].map(async path => [path, await probe(path)] as const)); }
+  catch (error) { if (availabilityRun === run) invalidateAvailability(); throw error; }
+  if (run !== availabilityRun) return false;
+  availabilityRun = { phase: 'idle', version: run.version };
+  let changed = false;
+  for (const [path, exists] of results) {
+    if (availability.get(path) !== exists) changed = true;
+    availability.set(path, exists);
+  }
+  for (const path of availability.keys()) if (!paths.has(path)) availability.delete(path);
+  return changed;
+}
 
 // Without this door an e2e run cuts real worktrees in the real user-data directory and leaves them there.
 // Not behind `machine-check`: only that screen can choose a folder, and a build with it off must still find the projects a build with it on saved there (ONL-3111).
@@ -30,12 +68,18 @@ export function workspaceRoot(): string {
 export function projectsFolderMayChange(): boolean {
   try { if (statSync(workspaceRoot()).isFile()) return true; } catch {}
   if (domain.degraded() || Object.keys(domain.read().workspaces).length > 0) return false;
-  try { return readdirSync(workspaceRoot()).every((name) => name === 'workspaces.json'); }
+  try { return readdirSync(workspaceRoot()).every((name) => name === 'workspaces.json' || name === `${IN_PLACE_PROJECTS_FILE}.json`); }
   catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
 }
 
-export function workspacePathFor(repoIdentity: string, workspaceName: string): string {
-  return join(workspaceRoot(), repoIdentityDirName(repoIdentity), workspaceName);
+export function workspacePathFor(repoIdentity: string, workspaceName: string, source?: string): string {
+  const project = wslProject(source);
+  return project === undefined ? join(workspaceRoot(), repoIdentityDirName(repoIdentity), workspaceName) : wslWorktreePath(project, repoIdentityDirName(repoIdentity), workspaceName);
+}
+
+export function workspaceProcessRoot(worktree: string): string {
+  const project = wslProject(worktree);
+  return project === undefined ? workspaceRoot() : wslWorktreeRoot(project);
 }
 
 export interface ProjectRecord extends WorkspaceCreated {
@@ -64,7 +108,7 @@ interface RegistryState {
   appChoices?: Record<string, string>;
 }
 
-const domain = defineDomain<RegistryState>({
+const sharedFile = defineDomain<RegistryState>({
   name: 'workspaces',
   version: 4,
   fallback: () => ({ workspaces: {}, archivedRepos: {}, workspaceNames: {}, workspaceOrder: [] }),
@@ -117,27 +161,120 @@ const domain = defineDomain<RegistryState>({
   },
 });
 
+interface InPlaceState {
+  workspaces: Record<string, ProjectRecord>;
+}
+
+const IN_PLACE_PROJECTS_FILE = 'in-place-projects';
+
+/** Apart from `workspaces.json`, which builds before ONL-3462 read: they would treat a person's own folder as Onlook's to delete. */
+const IN_PLACE_PROJECTS_VERSION = 1;
+
+const inPlaceFile = defineDomain<InPlaceState>({
+  name: IN_PLACE_PROJECTS_FILE,
+  version: IN_PLACE_PROJECTS_VERSION,
+  fallback: () => ({ workspaces: {} }),
+  root: workspaceRoot,
+});
+
+function rereadInPlaceAfterFailure(): void {
+  if (inPlaceFile.degraded()) void inPlaceFile.reset();
+}
+
+export function inPlaceProjectsState(): 'ok' | 'unreadable' | 'newer' {
+  rereadInPlaceAfterFailure();
+  if (inPlaceFile.degraded()) return 'unreadable';
+  try {
+    return canWriteStateFile(join(workspaceRoot(), `${IN_PLACE_PROJECTS_FILE}.json`), IN_PLACE_PROJECTS_VERSION) ? 'ok' : 'newer';
+  } catch {
+    return 'unreadable';
+  }
+}
+
+function sameRecords(a: Record<string, ProjectRecord>, b: Record<string, ProjectRecord>): boolean {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
+}
+
+let merged: { shared: RegistryState; inPlace: InPlaceState; value: RegistryState } | undefined;
+
+const domain = {
+  read(): RegistryState {
+    const shared = sharedFile.read();
+    const inPlace = inPlaceFile.read();
+    if (merged?.shared === shared && merged.inPlace === inPlace) return merged.value;
+    const value = { ...shared, workspaces: { ...shared.workspaces, ...inPlace.workspaces } };
+    merged = { shared, inPlace, value };
+    return value;
+  },
+  update(fn: (current: RegistryState) => RegistryState): void {
+    rereadInPlaceAfterFailure();
+    const next = fn(domain.read());
+    const sharedRecords: Record<string, ProjectRecord> = {};
+    const inPlaceRecords: Record<string, ProjectRecord> = {};
+    for (const [key, record] of Object.entries(next.workspaces)) {
+      if (isInPlaceWorkspace(record)) inPlaceRecords[key] = record;
+      else sharedRecords[key] = record;
+    }
+    const shared = sharedFile.read();
+    const sharedNext: RegistryState = { ...next, workspaces: sharedRecords };
+    const keys = new Set([...Object.keys(shared), ...Object.keys(sharedNext)] as (keyof RegistryState)[]);
+    const sharedChanged = [...keys].some((key) => key === 'workspaces' ? !sameRecords(shared.workspaces, sharedRecords) : shared[key] !== sharedNext[key]);
+    if (!sameRecords(inPlaceFile.read().workspaces, inPlaceRecords)) {
+      try {
+        inPlaceFile.write({ workspaces: inPlaceRecords });
+      } catch (error) {
+        // A failed write leaves its value in the cache, and the next write would save it over the file (ONL-3462).
+        void inPlaceFile.reset();
+        throw error;
+      }
+    }
+    if (sharedChanged) sharedFile.write(sharedNext);
+  },
+  degraded(): boolean {
+    return sharedFile.degraded() || inPlaceFile.degraded();
+  },
+  async reset(): Promise<void> {
+    merged = undefined;
+    await Promise.all([sharedFile.reset(), inPlaceFile.reset()]);
+  },
+};
+
 // The key the session guard looks a project up by; `main/canvas/registry.ts` keys the same way.
 export const normalizePath = canonicalPath;
 
 // The timestamps are optional so a recovered record keeps its own dates without a second way into the registry (ONL-2522).
 export function rememberProject(
   workspace: WorkspaceCreated & Partial<Pick<ProjectRecord, 'createdAt' | 'lastOpenedAt'>>,
-): void {
-  const isNew = locate(domain.read().workspaces, workspace.workspacePath) === undefined;
+  mode: 'replace' | 'insert' = 'replace',
+): boolean {
+  invalidateAvailability();
+  for (const path of [workspace.workspacePath, workspace.sourcePath, workspace.sourceRepoRoot]) availability.delete(path);
+  let isNew = false;
+  const alreadyRegistered = Symbol('already-registered');
   const now = new Date().toISOString();
-  domain.update((state) => ({
-    ...state,
-    workspaces: {
-      ...state.workspaces,
-      [normalizePath(workspace.workspacePath)]: {
-        ...workspace,
-        createdAt: workspace.createdAt ?? now,
-        lastOpenedAt: workspace.lastOpenedAt ?? now,
-      },
-    },
-  }));
+  try {
+    domain.update((state) => {
+      isNew = locate(state.workspaces, workspace.workspacePath) === undefined;
+      if (mode === 'insert' && !isNew) throw alreadyRegistered;
+      return {
+        ...state,
+        workspaces: {
+          ...state.workspaces,
+          [normalizePath(workspace.workspacePath)]: {
+            ...workspace,
+            createdAt: workspace.createdAt ?? now,
+            lastOpenedAt: workspace.lastOpenedAt ?? now,
+          },
+        },
+      };
+    });
+  } catch (error) {
+    if (error === alreadyRegistered) return false;
+    throw error;
+  }
   if (isNew) reopenRemovedState(pathSpellings(workspace.workspacePath));
+  return true;
 }
 
 // Absent means imported; `origin` is optional so the file version did not move.
@@ -146,8 +283,25 @@ export function workspaceOrigin(record: Pick<WorkspaceCreated, 'origin'>): Works
 }
 
 // The session guard's oracle.
+export function projectShownInPlace(path: string): boolean {
+  const record = knownProject(path);
+  return record !== undefined && isInPlaceWorkspace(record);
+}
+
 export function knownProject(path: string): ProjectRecord | undefined {
-  return domain.read().workspaces[normalizePath(path)];
+  const workspaces = domain.read().workspaces;
+  return workspaces[normalizePath(path)] ?? (wslProject(path) === undefined ? undefined : locate(workspaces, path)?.record);
+}
+
+/** A folder shown in place with no app of its own to run: Onlook serves its files from outside it (ONL-3462). */
+export function servesPlainFolder(path: string): boolean {
+  const project = knownProject(path);
+  return project !== undefined && isInPlaceWorkspace(project) && !existsSync(join(path, 'package.json')) && !existsSync(join(path, STARTER_SERVER_FILE));
+}
+
+export function projectHasNoHistory(path: string): boolean {
+  const project = knownProject(path);
+  return project?.history === 'none' && workspaceHeldOrigin(project) === 'blank' && !existsSync(join(path, '.git'));
 }
 
 // `canonicalPath` falls back to a lexical resolve once the directory is gone, which on macOS is a second key for one project; the stored path is the fallback (ONL-2315).
@@ -160,6 +314,7 @@ function locate(
   if (direct) return { key, record: direct };
   const target = resolve(workspacePath);
   for (const [held, record] of Object.entries(workspaces)) {
+    if (wslProject(workspacePath) !== undefined && normalizePath(record.workspacePath) === key) return { key: held, record };
     if (resolve(record.workspacePath) === target) return { key: held, record };
   }
   return undefined;
@@ -219,7 +374,7 @@ export function newProjectSource(record: Pick<WorkspaceCreated, 'origin' | 'sour
 }
 
 export function workspaceHeldOrigin(record: WorkspaceCreated): HeldOrigin | undefined {
-  const identityDir = dirname(workspacePathFor(record.repoIdentity, record.workspaceName));
+  const identityDir = dirname(workspacePathFor(record.repoIdentity, record.workspaceName, record.sourcePath));
   const classified = heldBy(basename(identityDir));
   if (classified === undefined || classified.repoIdentity !== record.repoIdentity) return undefined;
   const origin = workspaceOrigin(record);
@@ -228,7 +383,7 @@ export function workspaceHeldOrigin(record: WorkspaceCreated): HeldOrigin | unde
     : origin === 'blank' || origin === 'copied' ? origin : undefined;
   if (heldOrigin !== classified.origin) return undefined;
   const canonicalBucket = normalizePath(identityDir);
-  if (canonicalBucket !== join(normalizePath(workspaceRoot()), basename(identityDir))) return undefined;
+  if (wslProject(record.sourcePath) === undefined && canonicalBucket !== join(normalizePath(workspaceRoot()), basename(identityDir))) return undefined;
   const source = existsSync(record.sourceRepoRoot)
     ? normalizePath(record.sourceRepoRoot)
     : join(normalizePath(dirname(record.sourceRepoRoot)), basename(record.sourceRepoRoot));
@@ -320,7 +475,7 @@ export function setProjectThumbnailProvider(
 
 function toProjectSummary(record: ProjectRecord, groupName: string): ProjectSummary {
   const derived =
-    workspaceOrigin(record) === 'blank'
+    workspaceOrigin(record) === 'blank' || isInPlaceWorkspace(record)
       ? record.workspaceName
       : t('project.card.name', { repo: groupName, copy: record.workspaceName });
   // From the provider's own memory, not a stat: this recomputes for every project on every broadcast.
@@ -330,17 +485,19 @@ function toProjectSummary(record: ProjectRecord, groupName: string): ProjectSumm
     workspacePath: record.workspacePath,
     name: record.displayName ?? derived,
     editableName: record.displayName ?? record.workspaceName,
+    ...(record.displayName === undefined ? {} : { displayName: record.displayName }),
     branchName: record.branchName,
     repoIdentity: record.repoIdentity,
     lastOpenedAt: record.lastOpenedAt,
     createdAt: record.createdAt,
     // A gone directory stays listed.
-    missing: !existsSync(record.workspacePath),
+    missing: !cachedExists(record.workspacePath),
     archived: record.archivedAt !== undefined,
   };
 }
 
 export function listWorkspaces(): WorkspaceSummary[] {
+  const sourceFor = (record: ProjectRecord): string => workspaceOrigin(record) === 'imported' && cachedExists(record.sourcePath) ? record.sourcePath : record.sourceRepoRoot;
   const state = domain.read();
   const byRepo = new Map<string, ProjectRecord[]>();
   for (const record of Object.values(state.workspaces)) {
@@ -358,7 +515,7 @@ export function listWorkspaces(): WorkspaceSummary[] {
     // The founding project answers, so opening or archiving a sibling cannot move where the next one is cut from (ONL-2480).
     // The oldest whose source is still reachable, because nothing ever removes a record and a gone folder would answer forever.
     const ordered = [...records].sort(byFounding);
-    const founding = ordered.find((record) => existsSync(newProjectSource(record))) ?? newest;
+    const founding = ordered.find((record) => cachedExists(sourceFor(record))) ?? newest;
     // From the folder, not `sourceRepoName`, which can predate the local-origin repair.
     const name =
       state.workspaceNames[repoIdentity] ??
@@ -366,7 +523,7 @@ export function listWorkspaces(): WorkspaceSummary[] {
     summaries.push({
       repoIdentity,
       name,
-      sourcePath: newProjectSource(founding),
+      sourcePath: sourceFor(founding),
       lastOpenedAt: newest.lastOpenedAt,
       archived: state.archivedRepos[repoIdentity] !== undefined,
       addedAt: ordered[0]?.createdAt ?? newest.createdAt,
@@ -502,5 +659,7 @@ export function setWorkspaceArchived(repoIdentity: string, archived: boolean): v
 }
 
 export function resetWorkspaceCache(): void {
+  invalidateAvailability();
+  availability.clear();
   domain.reset();
 }

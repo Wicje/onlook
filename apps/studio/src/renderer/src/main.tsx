@@ -1,4 +1,4 @@
-import { StrictMode } from 'react';
+import { StrictMode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 import { DIAGNOSTICS_HASH } from '@studio/events';
@@ -11,7 +11,7 @@ import { registerStudioIcons } from './icons/registry.js';
 import { trackInputModality } from './inputModality.js';
 import { trackTooltipWarmth } from './tooltipWarmth.js';
 import { initPerfTelemetry } from './perf/index.js';
-import { initReplay } from './replay/index.js';
+import { initReplay, isReplayRecording } from './replay/index.js';
 import { Root } from './Root.js';
 import { capable } from './capabilities.js';
 import { CloudCompatibility } from './cloud/UpdateRequired.js';
@@ -21,6 +21,10 @@ import { AstryxLanguage } from './AstryxLanguage.js';
 import { LayerProvider } from '@astryxdesign/core/Layer';
 import { TOAST_LANE } from './notifications/lane.js';
 import { studio } from './bridge.js';
+import { useAgentStore } from './agent/store.js';
+import { useCanvasStore } from './canvas/store.js';
+import { frameFlowNodes } from './canvas/model.js';
+import { observePresentedFrame } from './activation/presented-frame.js';
 
 // Module scope, not React context: this has to run before the first render.
 installRendererErrorHooks('tab');
@@ -29,11 +33,6 @@ registerStudioIcons();
 trackInputModality();
 trackTooltipWarmth();
 installTabFrames();
-// Two frames after the tab is shown again, it has drawn at its current widths; main then drops the view covering it (ONL-2744).
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
-  requestAnimationFrame(() => requestAnimationFrame(() => studio().tabPresented()));
-});
 log('renderer').info('tab view mounted');
 
 const container = document.getElementById('root');
@@ -57,7 +56,12 @@ const onboarding = hash.startsWith('#onboarding')
 // A developer instrument is not a user session and never records; module scope so StrictMode cannot double-init, not awaited so replay never gates first paint.
 if (!chatFixture && !onboarding && !isProjects && !isShowroom && !isDiagnostics) {
   void initReplay();
-  void initPerfTelemetry();
+  void initPerfTelemetry({
+    framesOnPage: () => frameFlowNodes(useCanvasStore.getState().nodes).length,
+    agentBusy: () => useAgentStore.getState().isStreaming,
+    otherTabAgentBusy: () => useAgentStore.getState().otherTabAgentBusy,
+    isReplayRecording,
+  });
 }
 
 // Each instrument is its own chunk, fetched only behind its hash, so the tab bundle carries none of `dev/`.
@@ -88,6 +92,23 @@ async function loadInstrument(): Promise<React.JSX.Element | undefined> {
   return undefined;
 }
 
+function InstrumentReady(): null {
+  useEffect(observePresentedFrame, []);
+  useEffect(() => {
+    studio().uiInteractive('loading');
+    let frameId: number | null = requestAnimationFrame(() => {
+      if (frameId === null) return;
+      frameId = null;
+      studio().uiInteractive('ready');
+    });
+    return () => {
+      if (frameId !== null) cancelAnimationFrame(frameId);
+      frameId = null;
+    };
+  }, []);
+  return null;
+}
+
 // Inter's faces use font-display: swap, so a first paint before it loads draws the fallback and then jumps (ONL-2593).
 // Bounded: a face that never loads must not hold the window blank.
 const FONT_WAIT_MS = 400;
@@ -100,7 +121,7 @@ void Promise.all([loadInstrument(), fontsReady]).then(([instrument]) => {
     <StrictMode>
       <AstryxLanguage>
         <LayerProvider toast={TOAST_LANE}>
-        {instrument ?? (
+        {instrument ? <>{instrument}<InstrumentReady /></> : (
           capable('account') ? <CloudCompatibility><Root /></CloudCompatibility> : <Root />
         )}
         </LayerProvider>
@@ -108,12 +129,3 @@ void Promise.all([loadInstrument(), fontsReady]).then(([instrument]) => {
     </StrictMode>,
   );
 });
-
-/* A developer instrument bypasses `Root`, so it reports `uiReady` here or its window waits out main's backstop. */
-const isDevInstrument =
-  chatFixture !== undefined ||
-  onboarding !== undefined ||
-  isProjects ||
-  isShowroom ||
-  isDiagnostics;
-if (isDevInstrument) studio().uiReady();

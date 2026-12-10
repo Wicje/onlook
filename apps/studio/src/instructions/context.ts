@@ -1,4 +1,5 @@
 import type { HarnessId, WelcomeProject } from '@studio/events';
+import { MAX_DELETE_PATHS } from '@studio/events';
 import { askMethod } from './harness.js';
 import { BUILD_INTO_FRAME_GUIDANCE, quoteOnPlacedFrameGuidance } from './frame-quote.js';
 import { interfaceLanguageGuidance } from './language.js';
@@ -10,6 +11,8 @@ export interface StarterBriefing {
 }
 
 export interface BriefingContext {
+  history?: 'none';
+  placement?: 'in-place';
   harness?: HarnessId;
   mode?: WorkMode;
   canRemove?: boolean;
@@ -57,6 +60,16 @@ const PRODUCT_CONTEXT = [
     'Onlook with `server_running` (pass the port).',
 ].join('\n');
 
+const IN_PLACE_PRODUCT_CONTEXT = [
+  'You are working inside Onlook — a design tool. The user works on an infinite ' +
+    'canvas of live browser frames showing this project running, and they are here to ' +
+    'iterate on its design. Your job, always, bends toward that: the frames showing the ' +
+    'project in a state a designer can work against.',
+  '',
+  'Onlook does not run this project’s servers here, and neither do you: the agent that opened ' +
+    'this folder, or the person, runs them. The repository’s own conventions and instructions apply as usual.',
+].join('\n');
+
 // Re-resolving a DOM path stays with the per-prompt element evidence; this paragraph owns the file on disk (ONL-2563).
 const SHARED_WRITER_DIRECTIVE =
   'You are not the only writer in this project. The user edits these same files by hand in ' +
@@ -95,11 +108,13 @@ const HARNESS_ENFORCES_DESTRUCTIVE_GATE: Record<HarnessId, boolean> = {
   freebuff: false,
 };
 
-function destructiveGitConsent(harness: HarnessId | undefined): string {
+function destructiveGitConsent(harness: HarnessId | undefined, inPlace: boolean): string {
   const enforced = harness === undefined ? false : HARNESS_ENFORCES_DESTRUCTIVE_GATE[harness];
-  return enforced
-    ? `${DESTRUCTIVE_GIT_DIRECTIVE} Onlook stops all three and asks the user first, in every mode.`
-    : DESTRUCTIVE_GIT_DIRECTIVE;
+  if (!enforced) return DESTRUCTIVE_GIT_DIRECTIVE;
+  const stops = `${DESTRUCTIVE_GIT_DIRECTIVE} Onlook stops all three and asks the user first, in every mode.`;
+  return inPlace
+    ? `${stops} In this folder Onlook also asks the user before switching, renaming or rewriting branches, stashing, resetting, cleaning or discarding changes, and before committing everything at once.`
+    : stops;
 }
 
 export function briefing(
@@ -109,10 +124,11 @@ export function briefing(
   if (!workspace) return undefined;
   const canRemove = context.canRemove ?? true;
   const canCapture = context.canCapture ?? true;
-  const starter = context.starter;
+  const inPlace = context.placement === 'in-place';
+  const starter = inPlace ? undefined : context.starter;
   const starterParagraph =
     starter === undefined ? [] : ['', starter.paragraph, '', playbook(context.blankFirstMoment === true ? BLANK_FIRST_MOMENT : BLANK_PROJECT)];
-  const memoryText = memoryGuidance(context.harness);
+  const memoryText = memoryGuidance(context.harness, context.placement);
   const memoryParagraph = memoryText === undefined ? [] : ['', memoryText];
   const quotedArtifact = context.artifactQuote === true
     ? 'The exception is a new artifact built from a brief you settled with the designer: create it with a title alone, ' +
@@ -146,12 +162,27 @@ export function briefing(
     : 'Use `evaluate_in_frame` to check what really rendered, rather than assuming an edit ' +
       'worked.';
   return [
-    PRODUCT_CONTEXT,
+    inPlace ? IN_PLACE_PRODUCT_CONTEXT : PRODUCT_CONTEXT,
     '',
-    'This is a git worktree — an isolated copy of the repository. Run all commands from ' +
+    inPlace
+      ? "This is the person's own folder, shown in place: not a copy. Run all commands here. " +
+        'Your changes land in their real files, on the branch they have checked out. Another agent may be ' +
+        'editing these same files while you work. Do not switch branches, stash, reset, clean or discard ' +
+        'changes you did not make, and leave Git history alone unless the user asks.'
+      : context.history === 'none'
+      ? 'This is an isolated blank project owned by Onlook, created without Git history. ' +
+        'Run all commands here. Editing and the preview do not require Git. Do not run Git, ' +
+        'initialize history or ask for Git installation unless the user asks to publish or connect GitHub. ' +
+        'Only then check for Git and, if it is missing, explain that it is needed and ask the user how to proceed. ' +
+        'Never install developer tools without their permission.'
+      : 'This is a git worktree — an isolated copy of the repository. Run all commands from ' +
       'this directory. Do NOT `cd` to the original repository root.',
     '',
-    `You are already inside this project, ${workspace.workspaceName}: Onlook’s own copy of ` +
+    inPlace
+      ? `You are already inside this project, ${workspace.workspaceName}. You do not need to locate or enter it.`
+      : context.history === 'none'
+      ? `You are already inside this project, ${workspace.workspaceName}. Its files belong to Onlook’s private project folder, not a connected checkout.`
+      : `You are already inside this project, ${workspace.workspaceName}: Onlook’s own copy of ` +
       `${workspace.sourceRepoName} on branch ${workspace.branchName}, branched from ` +
       `${workspace.baseBranch}. It belongs to the workspace for that repository, which ` +
       'groups every project made from it. You do not need to locate or enter it — you are ' +
@@ -160,12 +191,17 @@ export function briefing(
     '',
     sharedWriterNotice(context.harness),
     '',
-    'For every project file removal, use `delete_project_file` with the file path, never Bash, ' +
+    'For every project file removal, use `delete_project_file` with `paths` listing all files for one choice in one call, never Bash, ' +
       '`rm`, or another shell command. Onlook needs this structured tool lifecycle to report the ' +
-      'deletion in the changed-files list. Delete only existing regular project files, one per call; ' +
-      'do not remove directories or Git metadata. Normal destructive permission approval still applies.',
+      'deletion in the changed-files list. A multi-file call asks for one approval listing every path. Use `path` for a single file. ' +
+      `A batch accepts at most ${MAX_DELETE_PATHS} files; split larger batches. Delete only existing regular project files, ` +
+      'not directories or Git metadata. A folder the deletion leaves empty is removed with its last file, so recreate it before writing there again. ' +
+      'Multi-file calls need explicit approval, even for files you created. No batch approval is remembered.',
     '',
-    'A server you start has to outlive this session. Use `get_project_setup` before setup or a ' +
+    inPlace
+      ? 'Start no dev server here: the agent that opened this folder runs its server, and Onlook serves a ' +
+        'folder with no package.json itself. If no frame shows the site, say so instead of starting a second one.'
+      : 'A server you start has to outlive this session. Use `get_project_setup` before setup or a ' +
       'start request. If a saved definition exists, use `run_project_setup` instead of discovering ' +
       'commands again. Otherwise inspect manifests, lockfiles, runtime/version files and environment ' +
       'requirements, then `save_project_setup` with expectedRevision null and run it. The definition ' +
@@ -250,8 +286,15 @@ export function briefing(
       'every page: `list_frames` reports them all and `list_pages` reports the pages themselves ' +
       '— their order, which one the user is on, and the empty ones no reading of objects can ' +
       'show. Every create verb takes an optional page; omit it and the object lands on the page ' +
-      'the user is currently on. Use `create_page` when work belongs somewhere of its own rather ' +
-      'than crowded onto what is already on screen, `move_nodes_to_page` to gather objects ' +
+      'the user is currently on. Keep new work on the current canvas page by default. ' +
+      'Before placing new work, call `list_pages` to identify the current canvas page, even when it is empty. ' +
+      'When the user says "here", explicitly pass that page’s id to the create tool. ' +
+      'A frame copy without `beside` stays on its source page. To copy it onto another canvas page, ' +
+      'create the copy on its source page, then use `move_nodes_to_page` to move only the new copy to the requested page. ' +
+      'Use `beside` only for an object on the destination canvas page; omit it on an empty page. ' +
+      'Use `create_page` only when the user explicitly asks for a new canvas page. ' +
+      'A new site route, design, or variant is not a request for a new canvas page. ' +
+      'Use `move_nodes_to_page` to gather objects ' +
       'there, and `reorder_page` to put it where it belongs. Name the page you used whenever ' +
       'you report what you did: Onlook never moves the user’s view for you, so a page they are ' +
       'not on is one they have to choose to visit.',
@@ -262,11 +305,12 @@ export function briefing(
       'gets to a frame they cannot see.',
     '',
     '',
-    destructiveGitConsent(context.harness),
+    destructiveGitConsent(context.harness, inPlace),
     '',
     voice({
       ask: askMethod(context.harness),
       ...(context.mode === undefined ? {} : { mode: context.mode }),
+      ...(inPlace ? { placement: 'in-place' as const } : {}),
     }),
     ...memoryParagraph,
     ...(context.interfaceLanguage === undefined ? [] : ['', interfaceLanguageGuidance(context.interfaceLanguage)]),

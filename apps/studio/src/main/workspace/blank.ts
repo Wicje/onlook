@@ -14,9 +14,11 @@ import { writeScaffold } from '../starter/scaffold.js';
 import { type BlankCreationFailure, gitFailure, systemErrorCode } from './creation-failure.js';
 import { deleteBranch, git, gitFailureDetail, initializeRepository, removeWorktree } from './git.js';
 import type { ReadyWorkspacePlan } from './index.js';
-import { generateWorkspaceName, mintBlankIdentity, SWEPT_DIR_PREFIXES, titleCaseWorkspaceName } from './naming.js';
+import { generateWorkspaceName, isWindowsDeviceName, mintBlankIdentity, slugify, SWEPT_DIR_PREFIXES, titleCaseWorkspaceName } from './naming.js';
 import { workspacePathFor, workspaceRoot } from './store.js';
 import { canForgetProjectState, forgetProjectState } from './project-state.js';
+import { gitAvailable } from '../env/git-available.js';
+import type { WorkspaceCreated } from '@studio/events';
 
 const logger = log('workspace');
 
@@ -32,8 +34,8 @@ export interface BlankBucket {
   marker: string;
 }
 
-export function blankBucketPaths(repoIdentity: string, workspaceName: string): BlankBucket {
-  const worktree = workspacePathFor(repoIdentity, workspaceName);
+export function blankBucketPaths(repoIdentity: string, workspaceName: string, sourcePath?: string): BlankBucket {
+  const worktree = workspacePathFor(repoIdentity, workspaceName, sourcePath);
   const identityDir = dirname(worktree);
   return {
     identityDir,
@@ -61,9 +63,12 @@ export type BlankClaimResult =
   | { ok: true; claim: BlankClaim }
   | { ok: false; reason: 'bucket-exists' };
 
-export function claimBlankBucket(options: { repoIdentity?: string } = {}): BlankClaimResult {
+export function claimBlankBucket(options: { repoIdentity?: string; workspaceName?: string } = {}): BlankClaimResult {
   const repoIdentity = options.repoIdentity ?? mintBlankIdentity();
-  const workspaceName = generateWorkspaceName();
+  const asked = options.workspaceName;
+  const workspaceName = asked !== undefined && asked !== BLANK_SOURCE_DIR && asked === slugify(asked) && asked !== '' && !isWindowsDeviceName(asked)
+    ? asked
+    : generateWorkspaceName();
   const branchName = `${BLANK_HANDLE}/${workspaceName}`;
   const claimed = claimBucket({ repoIdentity, workspaceName, branchName });
   if (!claimed.ok) return claimed;
@@ -77,9 +82,10 @@ export function claimBucket(claim: {
   repoIdentity: string;
   workspaceName: string;
   branchName: string;
+  sourcePath?: string;
 }): { ok: true; bucket: BlankBucket } | { ok: false; reason: 'bucket-exists' } {
-  const bucket = blankBucketPaths(claim.repoIdentity, claim.workspaceName);
-  mkdirSync(workspaceRoot(), { recursive: true });
+  const bucket = blankBucketPaths(claim.repoIdentity, claim.workspaceName, claim.sourcePath);
+  mkdirSync(dirname(bucket.identityDir), { recursive: true });
   try {
     // Non-recursive: EEXIST is the refusal; a recursive mkdir would merge into an existing bucket.
     mkdirSync(bucket.identityDir);
@@ -111,8 +117,15 @@ export async function initBlankSource(
   claim: BlankClaim,
   adapter: StarterAdapter,
   manager?: ManagerChoice,
-): Promise<{ ok: true } | { ok: false; detail: string; failure: BlankCreationFailure }> {
+  available: () => Promise<boolean> = () => gitAvailable(),
+): Promise<{ ok: true; history?: 'none' } | { ok: false; detail: string; failure: BlankCreationFailure }> {
   const { source } = claim.bucket;
+  if (!await available()) {
+    writeScaffold(source, adapter.files(manager));
+    mkdirSync(claim.bucket.worktree);
+    writeScaffold(claim.bucket.worktree, adapter.files(manager));
+    return { ok: true, history: 'none' };
+  }
   writeScaffold(source, adapter.files(manager));
   const initialized = await initializeRepository(source);
   if (!initialized.ok) return { ok: false, detail: gitFailureDetail('init', initialized), failure: gitFailure('git_init', initialized) };
@@ -141,6 +154,16 @@ export function constructBlankPlan(claim: BlankClaim): ReadyWorkspacePlan {
     workspaceName: claim.workspaceName,
     branchName: claim.branchName,
     workspacePath: claim.bucket.worktree,
+  };
+}
+
+export function blankWithoutHistory(claim: BlankClaim): WorkspaceCreated {
+  const { kind: _kind, baseRef: _baseRef, baseRefSource: _baseRefSource, ...workspace } = constructBlankPlan(claim);
+  return {
+    ...workspace,
+    origin: 'blank',
+    history: 'none',
+    copiedEnvFiles: [],
   };
 }
 

@@ -139,7 +139,7 @@ function AccountMark({ initials, picture, isOffline, onPictureRefused, size = AV
 export function AccountMenu({
   variant, state, onSignIn, onSignOut, onSettings, onHelp, onAccountSettings, onTeams, onSwitchWorkspace, busy = false, error,
 }: AccountMenuProps): React.JSX.Element | null {
-  const offline = state.session === 'signed-in' && state.connection !== 'connected';
+  const offline = state.session === 'signed-in' && state.connection === 'offline';
   const statusText = offline ? t('account.offline') : undefined;
   const profile = state.profile;
   const email = state.me?.user?.email ?? profile?.email ?? undefined;
@@ -162,6 +162,7 @@ export function AccountMenu({
     label: facts.length === 0 ? t('account.menu') : `${t('account.menu')} — ${facts.join(', ')}`,
     testId: 'onlook-account-menu', ...ANCHOR[variant],
   });
+  const { triggerRef } = menu;
   const [isHovered, setIsHovered] = useState(false);
   // The URL, not a flag: the next person's picture gets its own attempt (ONL-2701).
   const [refusedPicture, setRefusedPicture] = useState<string | undefined>(undefined);
@@ -207,7 +208,7 @@ export function AccountMenu({
   return slot(
     <>
       <button type="button" className="account-trigger" style={{ ...TRIGGER[variant], background: fill }}
-        ref={menu.triggerRef} aria-haspopup="menu" aria-expanded={menu.isOpen}
+        ref={triggerRef} aria-haspopup="menu" aria-expanded={menu.isOpen}
         aria-label={[t('account.menu'), name, statusText].filter((part) => part !== undefined && part !== '').join(' — ')}
         data-testid="onlook-account-trigger"
         onMouseEnter={() => setIsHovered(true)} onMouseLeave={() => setIsHovered(false)}

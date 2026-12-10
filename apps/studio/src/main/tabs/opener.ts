@@ -1,4 +1,3 @@
-import type { WebContentsView } from 'electron';
 import type { TabLinkTarget, WindowRecord, WorkspaceCreated } from '@studio/events';
 import { readOnboardingState } from '../onboarding/state.js';
 import { capture, resolveWorkspaceTelemetryProperties } from '../telemetry/index.js';
@@ -15,6 +14,7 @@ import type { Tab } from './tab.js';
 import { tabCreated, type TabCreateMethod, type TabSelectMethod } from './telemetry.js';
 import type { TabViewPool } from './view-pool.js';
 import type { TabWindow } from './window.js';
+import { frameFor } from './view-frame.js';
 
 export interface TabOpenerPort {
   activate(id: string, method: TabSelectMethod, tookSpare?: boolean): void;
@@ -45,29 +45,15 @@ export class TabOpener {
     if (createFrom !== undefined && this.opens.isAtProjectLimit()) return undefined;
     const spare = createFrom === undefined ? undefined : this.views.takeSpare();
     // The tab takes the spare's id: its renderer answers only to the id it was born with (ONL-2318).
-    let id: string;
-    let view: WebContentsView;
+    const id = spare?.id ?? this.book.nextTabId();
     const purpose = createFrom === undefined ? 'projects' : 'parked';
     const holdsBack = purpose === 'projects'
       ? this.window.window.isVisible()
-      : revealsOnPaint({ ...(spare === undefined ? {} : { spare }), isParked: true });
-    if (spare === undefined) {
-      id = this.book.nextTabId();
-      view = this.views.newView(!holdsBack);
-      if (holdsBack) {
-        if (purpose === 'projects') this.window.attach(view, 0);
-        else view.setVisible(false);
-      }
-    } else {
-      ({ id, view } = spare);
-    }
+      : revealsOnPaint({ ready: spare !== undefined && frameFor(spare.view).ready, isParked: true });
     const tab: Tab = { id, isWorking: false };
-    this.views.adopt(tab, view);
-    if (holdsBack) this.presentation.holdBack(tab);
     this.book.enter(tab);
+    const view = this.presentation.prepareView(tab, holdsBack ? 'held' : 'shown', spare?.view);
     this.window.layout();
-    // Held back until it paints: revealed at creation it shows bare ground for the whole bundle load (ONL-2318).
-    if (holdsBack) this.presentation.revealWhenPainted(tab, view);
     if (spare === undefined) loadTab(view.webContents, birthFacts(id, purpose));
     // Before the reveal, so the tab's first broadcast already carries the create phase (ONL-2244).
     if (createFrom !== undefined)
@@ -82,7 +68,10 @@ export class TabOpener {
 
   openFromActive(method: 'plus' | 'hotkey' = 'plus'): string | undefined {
     if (!this.port.canCreate()) return undefined;
-    return this.open(this.book.sourceForActive(), method);
+    const createFrom = this.book.sourceForActive();
+    // A source of its own, always: `open(undefined)` mints a second Projects Tab, which nothing then shows (ONL-3410).
+    if (createFrom === undefined) return undefined;
+    return this.open(createFrom, method);
   }
 
   /** Answers the landing, so a caller can report an identity that exists (ONL-2212). */
@@ -145,6 +134,7 @@ export class TabOpener {
   /** Cold, never warm: a restored tab starts no backend until its first activation (ONL-2208). */
   restore(record: WindowRecord | undefined): void {
     const plan = planRestore(record, {
+      openProjectCount: this.book.projectTabCount(),
       exists: (workspacePath) => projectAt(workspacePath).ok,
       isOpen: (workspacePath) => this.book.tabForWorkspace(workspacePath) !== undefined,
     });

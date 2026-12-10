@@ -5,90 +5,90 @@ It does not license Onlook or grant rights to trademarks or unverified assets.
 Entries marked for review are not a statement of publication clearance.
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.322
+@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.337
 License: SEE LICENSE IN LICENSE.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.322
+@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.337
 License: SEE LICENSE IN LICENSE.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-x64/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-x64/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.322
+@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.337
 License: SEE LICENSE IN LICENSE.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64-musl/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64-musl/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.322
+@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.337
 License: SEE LICENSE IN LICENSE.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.322
+@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.337
 License: SEE LICENSE IN LICENSE.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64-musl/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64-musl/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk-linux-x64@0.3.322
+@anthropic-ai/claude-agent-sdk-linux-x64@0.3.337
 License: SEE LICENSE IN LICENSE.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.322
+@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.337
 License: SEE LICENSE IN LICENSE.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-arm64/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-arm64/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk-win32-x64@0.3.322
+@anthropic-ai/claude-agent-sdk-win32-x64@0.3.337
 License: SEE LICENSE IN LICENSE.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-x64/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-x64/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
 
 
 ========================================================================
-@anthropic-ai/claude-agent-sdk@0.3.322
+@anthropic-ai/claude-agent-sdk@0.3.337
 License: SEE LICENSE IN README.md
 Review: custom-or-compound-review
-Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/0.3.322
+Source: https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/0.3.337
 
 --- LICENSE.md ---
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
@@ -115,7 +115,7 @@ npm install @anthropic-ai/claude-agent-sdk
 
 ## The `/core` entry (for apps that bundle the SDK)
 
-`@anthropic-ai/claude-agent-sdk/core` exports the same `query()`, `startup()`, `prewarm()`, `tool()`, `createSdkMcpServer()`, `renameSession()`/`tagSession()`/`deleteSession()`, `resolveSettings()`/`filterEscalatingDefaultMode()` and runtime constants as the root entry, and nothing else — no session listing/reading/import helpers — so its eagerly loaded code is about a quarter of the root's; the settings resolver behind `resolveSettings()` and the code behind the three session mutations load on first call. Unlike the root entry it does **not** inline the SDK's peer dependencies: `zod` (^4, as declared in this package's `peerDependencies`) and `@modelcontextprotocol/sdk` (^1.29) are imported from your install — specifically the `zod/v4` subpath, plus `zod/v3` when the settings resolver loads — which is what you want when your bundler already carries them. (zod 3.25+, which carries the v4 engine under `zod/v4`, also works in practice, but ^4 is the supported range.) Import from **either** the root **or** `/core` in a given process, not both — they are separate bundles, and mixing them loads two copies of the SDK's classes and state. Its types require TypeScript 5.0+.
+`@anthropic-ai/claude-agent-sdk/core` exports the same `query()`, `startup()`, `prewarm()`, `tool()`, `createSdkMcpServer()`, `getSessionInfo()`, `renameSession()`/`tagSession()`/`archiveSession()`/`unarchiveSession()`/`deleteSession()`, `resolveSettings()`/`filterEscalatingDefaultMode()`/`matchDeniedModels()` and runtime constants as the root entry, and nothing else — no other session listing/reading/import helpers — so its eagerly loaded code is about a quarter of the root's; the settings resolver behind `resolveSettings()`, the matcher behind `matchDeniedModels()` and the code behind `getSessionInfo()` and the session mutations load on first call. Unlike the root entry it does **not** inline the SDK's peer dependencies: `zod` (^4, as declared in this package's `peerDependencies`) and `@modelcontextprotocol/sdk` (^1.29) are imported from your install — specifically the `zod/v4` subpath, plus `zod/v3` when the settings resolver loads — which is what you want when your bundler already carries them. (zod 3.25+, which carries the v4 engine under `zod/v4`, also works in practice, but ^4 is the supported range.) Import from **either** the root **or** `/core` in a given process, not both — they are separate bundles, and mixing them loads two copies of the SDK's classes and state. Its types require TypeScript 5.0+.
 
 ## Compiled binaries (`bun build --compile`)
 
@@ -5004,10 +5004,10 @@ SOFTWARE.
 
 
 ========================================================================
-electron@43.7.7
+electron@43.8.1
 License: MIT
 Review: permissive
-Source: https://registry.npmjs.org/electron/43.7.7
+Source: https://registry.npmjs.org/electron/43.8.1
 Additional notice: LICENSES.chromium.html (audit snapshot SHA-256 7ae82e97b8a60b9d97871e0e11a05285aea2d42bef665f93f6a4f415235839ed; packaged copy is target-specific)
 
 --- LICENSE ---
@@ -6578,6 +6578,35 @@ THE SOFTWARE.
 
 
 ========================================================================
+lottie-web@5.12.2
+License: MIT
+Review: permissive
+Source: https://registry.npmjs.org/lottie-web/5.12.2
+
+--- LICENSE.md ---
+The MIT License (MIT)
+
+Copyright (c) 2015 Bodymovin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
 math-intrinsics@1.1.0
 License: MIT
 Review: permissive
@@ -6993,6 +7022,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
+
+
+========================================================================
+noto-emoji-animation@sha256-2d5db4bc9e75b025
+License: CC-BY-4.0
+Review: custom-or-compound-review
+Source: https://googlefonts.github.io/noto-emoji-animation/
+
+--- CREDITS.txt ---
+Animated Noto Emoji by Google, licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Unmodified Lottie files from https://googlefonts.github.io/noto-emoji-animation/
 
 
 ========================================================================

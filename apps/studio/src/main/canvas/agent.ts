@@ -32,7 +32,10 @@ import { registerImage, settlePending } from '../images/store.js';
 import { serverBookEntries } from '../server/book.js';
 import { capture, resolveWorkspaceTelemetryProperties } from '../telemetry/index.js';
 import type { RevealFacts } from './capture-view.js';
+import { captureOffPageFrame } from './off-page.js';
+import { withOffPageCapture } from './off-page-capture.js';
 import { captureFrame, clipFrame, evaluateInFrame, readFrame, type OffPage } from './gate.js';
+import { freshAlsoFailedReason, liveOnlyNotDrawingReason, notDrawingFactIn } from './not-drawing.js';
 import { frameCaptureFailureReason, measureFrameCapture } from './capture-metrics.js';
 import type { ClipTarget, FramePicture, FramePictures, PictureMiss, PictureTarget } from './clip.js';
 import { FrameRefBook, frameReadText, type FrameReadScope } from './frame-read.js';
@@ -704,22 +707,37 @@ export async function evaluateInAgentFrame(
   });
 }
 
+/** `signal` is the agent turn's: a cancelled turn cancels the fresh capture it started (ONL-3400). */
+export interface AgentCaptureOptions {
+  mode?: 'live-only';
+  setupScript?: string;
+  signal?: AbortSignal;
+}
+
 export async function captureAgentFrame(
   worktreePath: string,
   frameId: CanvasNodeId,
   revealed?: RevealFacts,
+  options?: AgentCaptureOptions,
 ): Promise<FrameCaptureResult> {
-  return measureFrameCapture((facts) => captureAgentFrameResult(worktreePath, frameId, facts), revealed);
+  return measureFrameCapture((facts) => captureAgentFrameResult(worktreePath, frameId, facts, options), revealed);
 }
 
 async function captureAgentFrameResult(
   worktreePath: string,
   frameId: CanvasNodeId,
   revealed: RevealFacts,
+  options?: AgentCaptureOptions,
 ): Promise<FrameCaptureResult> {
   const { doc, currentPageId } = await host.paged(worktreePath);
   const offPage = doc === null ? undefined : offPageOf(doc, currentPageId, frameId);
-  const result = doc
+  if (doc && offPage && options?.mode !== 'live-only' && options?.setupScript === undefined) {
+    return withOffPageCapture({ doc, currentPageId }, frameId,
+      listener => host.observe(worktreePath, listener),
+      signal => captureOffPageFrame(doc.nodes[frameId]!, worktreePath, signal),
+      options?.signal);
+  }
+  const result: FrameCaptureResult = doc
     ? await captureFrame({
         mirror: frameMirror(),
         docId: doc.docId,
@@ -727,8 +745,22 @@ async function captureAgentFrameResult(
         ...(doc.nodes[frameId]?.kind === 'artifact' ? { artifactId: doc.nodes[frameId].content.artifactId } : {}),
         ...(offPage === undefined ? {} : { offPage }),
         revealed,
+        ...(options?.setupScript === undefined ? {} : { setupScript: options.setupScript }),
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
       })
     : { ok: false as const, reason: "this session's project is no longer open" };
+  const notDrawing = result.ok ? undefined : notDrawingFactIn(result.reason);
+  const node = doc?.nodes[frameId];
+  if (!result.ok && notDrawing !== undefined && doc && node) {
+    if (options?.mode === 'live-only' || options?.setupScript !== undefined) return { ok: false, reason: liveOnlyNotDrawingReason(result.reason) };
+    const fresh = await withOffPageCapture({ doc, currentPageId }, frameId,
+      listener => host.observe(worktreePath, listener),
+      signal => captureOffPageFrame(node, worktreePath, signal),
+      options?.signal);
+    if (!fresh.ok) return { ok: false, reason: freshAlsoFailedReason(result.reason, fresh.reason) };
+    delete revealed.stalledStep;
+    return { ...fresh, freshBecause: notDrawing };
+  }
   // The result reaches the model; this line reaches a human reading the log (ONL-2304). An off-page frame is an expected state, not an issue the error guardrail should mint (ONL-2488).
   if (!result.ok && offPage === undefined) {
     logger.error('capture_frame failed', { frame_id: frameId, reason: result.reason });

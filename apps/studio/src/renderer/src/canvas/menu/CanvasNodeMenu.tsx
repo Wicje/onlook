@@ -1,13 +1,13 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { openExportPanel } from '../artifact/exportPanelState.js';
 import { requestComposerFocus, requestComposerText } from '../../chat/composerRequest.js';
-import { useWorkspaceStore } from '../../workspace/store.js';
+import { useIsInPlace, useWorkspaceStore } from '../../workspace/store.js';
 import { sendTelemetry } from '../telemetry.js';
 import { ContextMenu } from '@astryxdesign/core/ContextMenu';
 import { Divider } from '@astryxdesign/core/Divider';
 import { DropdownMenuItem } from '@astryxdesign/core/DropdownMenu';
 import { Icon } from '@astryxdesign/core/Icon';
-import type { CodeMapping, CanvasNodeId, CanvasPageId, ViewRect } from '@studio/events';
+import type { CodeMapping, CanvasNodeId, CanvasPageId } from '@studio/events';
 import { t } from '@studio/i18n';
 import { ForwardIcon } from '../../icons/glyphs.js';
 import { Submenu } from '../../menu/Submenu.jsx';
@@ -27,9 +27,6 @@ import {
   type CanvasMenuVerb,
 } from './items.js';
 
-/** The flow rect a duplicate is placed inside; a panel row, outside React Flow, has none. */
-type ReadViewRect = () => ViewRect | undefined;
-
 /** The selected element's mapping, held beside the anchor rects (ONL-2563). */
 function selectedMapping(): CodeMapping | null {
   const state = useCanvasStore.getState();
@@ -40,7 +37,6 @@ function selectedMapping(): CodeMapping | null {
 function runVerb(
   verb: CanvasMenuVerb,
   selection: CanvasMenuSelection,
-  view: ViewRect | undefined,
 ): void {
   if (verb === 'open-element' || verb === 'open-component') {
     if (!useSettingsStore.getState().experimentalCodePanel) return;
@@ -59,7 +55,7 @@ function runVerb(
   const store = useCanvasStore.getState();
   switch (verb) {
     case 'duplicate':
-      store.duplicateSelectedFrame(view);
+      store.duplicateSelectedFrame();
       return;
     case 'restore-aspect-ratio':
       store.restoreImageAspectRatio(target.id);
@@ -115,16 +111,15 @@ function moveToPage(selection: CanvasMenuSelection, pageId: CanvasPageId): void 
 function CanvasNodeMenuItems({
   nodeId,
   isMenuOpen,
-  readViewRect,
 }: {
   nodeId: CanvasNodeId;
   isMenuOpen: boolean;
-  readViewRect?: ReadViewRect;
 }): React.JSX.Element | null {
   const codeEnabled = useSettingsStore((state) => state.experimentalCodePanel);
   const isCodeVisible = useCanvasStore(isCodePanelVisible);
   // Code's canvas hook is the sole requester while visible; otherwise ask only on right-click.
   useSelectionMappingRequest(isMenuOpen && !isCodeVisible);
+  const isInPlace = useIsInPlace();
   const doc = useCanvasStore((state) => state.doc);
   const selectedNodeIds = useCanvasStore((state) => state.selectedNodeIds);
   const selection = useMemo(
@@ -142,8 +137,9 @@ function CanvasNodeMenuItems({
         !codeEnabled || mapping === null
           ? null
           : { component: mapping.component, hasDefinition: mapping.definition !== null },
+        !isInPlace,
       ),
-    [selection, mapping, codeEnabled],
+    [selection, mapping, codeEnabled, isInPlace],
   );
   if (items.length === 0) return null;
   return (
@@ -179,7 +175,7 @@ function CanvasNodeMenuItems({
                 ? {}
                 : { endContent: <MenuKeyHint keys={KEY_HINTS[item.verb] ?? ''} /> })}
               onClick={() => {
-                runVerb(item.verb, selection, readViewRect?.());
+                runVerb(item.verb, selection);
               }}
             />
           )}
@@ -191,7 +187,6 @@ function CanvasNodeMenuItems({
 
 export interface CanvasNodeMenuProps {
   nodeId: CanvasNodeId;
-  readViewRect?: ReadViewRect;
   /** The canvas zoom the trigger is drawn at; a Designs row sits outside the flow and passes none. */
   readZoom?: () => number;
   /** The right-click target. */
@@ -201,7 +196,6 @@ export interface CanvasNodeMenuProps {
 /** One menu of verbs for any node kind, reachable from the canvas and from the Designs row (ONL-2486). */
 export function CanvasNodeMenu({
   nodeId,
-  readViewRect,
   readZoom,
   children,
 }: CanvasNodeMenuProps): React.JSX.Element {
@@ -251,13 +245,12 @@ export function CanvasNodeMenu({
     <ContextMenu
       ref={triggerRef}
       label={t('canvas.node.menu.label')}
-      menuContent={
+      menuContent={isMenuOpen ? (
         <CanvasNodeMenuItems
           nodeId={nodeId}
           isMenuOpen={isMenuOpen}
-          {...(readViewRect ? { readViewRect } : {})}
         />
-      }
+      ) : null}
       menuWidth={200}
       style={MENU_SURFACE}
       // The verbs act on the selection, so opening on an unselected node claims it first.

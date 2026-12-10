@@ -12,7 +12,7 @@ import { INERT_BUTTON, PillText } from './primitives.js';
 import { dropdownFor, isActionable, prOf, type GitPillDropdownId, type GitPillState, type GitPullRequest } from './state.js';
 import { fill, type GitStatusStrings } from './strings.js';
 
-export type GitPillScale = 'chrome' | 'card';
+export type GitPillScale = 'chrome' | 'card' | 'preview';
 
 export interface GitPillGlyphs {
   branch: ReactNode;
@@ -30,6 +30,7 @@ export interface GitStatusPillProps {
   glyphs: GitPillGlyphs;
   scale?: GitPillScale;
   tooltip?: readonly string[];
+  failure?: { label: string; nextStep: string };
   isTooltipOpen?: boolean;
   onTooltipOpenChange?: (isOpen: boolean) => void;
   /** Awaited before the menu is placed, so a host too short for it can make room first (ONL-2206). */
@@ -176,7 +177,7 @@ function showsPrSegment(state: GitPillState): boolean {
 }
 
 export function menuFor(state: GitPillState, scale: GitPillScale): GitPillDropdownId | undefined {
-  return scale !== 'card' && state.mode !== 'working' ? dropdownFor(state) : undefined;
+  return scale === 'chrome' && state.mode !== 'working' ? dropdownFor(state) : undefined;
 }
 
 // A queued cell explains itself where the pointer is; the branch line stays the branch line.
@@ -229,6 +230,13 @@ const POPOVER_OPTIONS = {
   hasLightDismiss: true,
   hasEscapeDismiss: true,
 } as const;
+
+export function noAccessLineFor(state: GitPillState, strings: GitStatusStrings): string | undefined {
+  if (state.id !== 'no-access') return undefined;
+  const line = strings.noAccessLine[state.reason ?? 'plain'];
+  const account = state.account;
+  return account === undefined ? fill(line.nameless, { repo: state.repo }) : fill(line.named, { repo: state.repo, account });
+}
 
 /** The cell's host type never changes: a changed type unmounts the subtree and loses the label's morph; the press is an overlay. */
 export function bodyPropsFor(label: string | undefined, { isWorking }: { isWorking: boolean }) {
@@ -409,6 +417,7 @@ export function GitStatusPill({
   glyphs,
   scale = 'chrome',
   tooltip,
+  failure,
   isTooltipOpen,
   onTooltipOpenChange,
   onMenuOpenChange,
@@ -436,10 +445,11 @@ export function GitStatusPill({
   const lastPrRef = useRef<GitPullRequest | undefined>(undefined);
   /** Likewise the departing menu. */
   const lastDropdownRef = useRef<GitPillDropdownId | undefined>(undefined);
-  const isCard = scale === 'card';
+  const isChrome = scale === 'chrome';
   const isWorking = state.mode === 'working';
   /* Chrome-only, like the menu: the card pill carries no queue of its own. */
-  const showsQueued = isQueued && !isCard && !isWorking;
+  // Never on the skeleton: it has no label, so a queued one would read as a tinted blank the pointer can still press.
+  const showsQueued = isQueued && isChrome && !isWorking && state.id !== 'first-paint';
   const look = lookOf(state, showsQueued);
   const pr = prOf(state);
   const dropdown = menuFor(state, scale);
@@ -451,16 +461,17 @@ export function GitStatusPill({
     if (dropdown !== undefined) lastDropdownRef.current = dropdown;
   }, [dropdown]);
   // The card pill exists only with a PR; the card's status word carries the rest (ONL-2172).
-  if (isCard && !pr) return null;
+  if (scale === 'card' && !pr) return null;
   /* Queued takes the body whatever the state derives: the word says Take Back, so the press must take back. */
-  const action = isCard ? undefined : showsQueued ? onAction : bodyAction(state, onAction, onOpenPr);
-  const label = labelFor(state, strings, isBodyHovered, action !== undefined, showsQueued);
-  const revealDropdown = isCard ? undefined : dropdown ?? lastDropdownRef.current;
+  const action = !isChrome ? undefined : showsQueued ? onAction : bodyAction(state, onAction, onOpenPr);
+  const shownFailure = !isWorking && !showsQueued && (state.id === 'create-pr' || state.id === 'push') ? failure : undefined;
+  const label = shownFailure?.label ?? labelFor(state, strings, isBodyHovered, action !== undefined, showsQueued);
+  const revealDropdown = isChrome ? dropdown ?? lastDropdownRef.current : undefined;
   const current = currentOptionOf(state);
   const hasPrSegment = showsPrSegment(state);
 
-  const height = isCard ? 'var(--studio-attachment-pill-height)' : 'var(--studio-git-pill-height)';
-  const fontSize = isCard ? 'var(--studio-git-card-label-size)' : 'var(--text-supporting-size)';
+  const height = isChrome ? 'var(--studio-git-pill-height)' : scale === 'preview' ? 'var(--studio-git-preview-pill-height)' : 'var(--studio-attachment-pill-height)';
+  const fontSize = isChrome ? 'var(--text-supporting-size)' : scale === 'preview' ? 'var(--studio-git-preview-label-size)' : 'var(--studio-git-card-label-size)';
   /* The two dividers are unlike on purpose: a full seam before the branch, a short faded dash before the chevron. */
   const divider = (
     <span
@@ -525,18 +536,18 @@ export function GitStatusPill({
       {prText}
     </HStack>
   );
-  const EDGE = isCard ? 'var(--spacing-1-5)' : 'var(--spacing-2)';
+  const EDGE = isChrome ? 'var(--spacing-2)' : 'var(--spacing-1-5)';
   const DIVIDER = 'var(--studio-git-divider-gap)';
   /* A point, not an Astryx `gap` step. On the glyph box, so it closes with it. */
   const LEADING_GAP_PX = 6;
-  const hasLabelCell = !isCard;
+  const hasLabelCell = scale !== 'card';
   const prStart = hasLabelCell ? DIVIDER : EDGE;
   const prEnd = prStart;
   /** Always mounted at chrome scale — see `Reveal`. */
-  const hasReveal = isCard ? hasPrSegment : true;
+  const hasReveal = isChrome || hasPrSegment;
   const prCell = (() => {
     if (!hasReveal) return null;
-    if (!revealPr || !onOpenPr || isCard)
+    if (!revealPr || !onOpenPr || !isChrome)
       return (
         <span className={CELL_CLASS} style={cellStyle(false, prStart, prEnd)}>
           {prSegment}
@@ -575,7 +586,8 @@ export function GitStatusPill({
     <HStack
       {...bodyProps}
       className={CELL_CLASS}
-      onClick={action === undefined && !isCard ? onNoActionPress : undefined}
+      tabIndex={state.id === 'no-git' && isChrome ? 0 : undefined}
+      onClick={action === undefined && isChrome ? onNoActionPress : undefined}
       {...(action === undefined ? {} : { 'data-interactive': 'true' })}
       onMouseEnter={() => setIsBodyHovered(true)}
       onMouseLeave={() => setIsBodyHovered(false)}
@@ -618,8 +630,8 @@ export function GitStatusPill({
       </Tooltip>
     );
   };
-  const hoverLines = hoverLinesFor(state, tooltip, showsQueued ? strings.queuedHint : undefined);
-  const noAccessLine = state.id === 'no-access' ? fill(strings.noAccessLine, { repo: state.repo, account: state.account }) : undefined;
+  const hoverLines = hoverLinesFor(state, shownFailure ? [shownFailure.nextStep] : tooltip, showsQueued ? strings.queuedHint : undefined);
+  const noAccessLine = noAccessLineFor(state, strings);
 
   return (
     <HStack
@@ -627,6 +639,7 @@ export function GitStatusPill({
       className={className}
       data-testid={testId ?? 'git-status-pill'}
       data-git-state={state.id}
+      data-failure={shownFailure === undefined ? undefined : 'true'}
       data-git-scale={scale}
       data-stale={state.mode === 'stale' ? 'true' : undefined}
       data-working={isWorking ? 'true' : undefined}
@@ -669,7 +682,7 @@ export function GitStatusPill({
       )}
       {prCell === null ? null : (
         <Reveal isOpen={hasPrSegment} testId="git-status-reveal">
-          {!isCard && divider}
+          {hasLabelCell && divider}
           {withTooltip(prCell, hoverLines.pr)}
         </Reveal>
       )}

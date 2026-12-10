@@ -3,10 +3,10 @@ import {
   discoveredWorktreesFor,
   newProjectTargetFor,
   selectedWorkspaceFor,
+  type AgentSetupCardOutcome,
   type DiscoverCtaOutcome,
   type ProjectImportEntryPoint,
   type ProjectImportOutcome,
-  type ProjectImportRefusalReason,
   type ProjectsSelection,
   type ProjectSummary,
   type RenameRequest,
@@ -21,10 +21,13 @@ import { registerProjectsActions } from '../diagnostics/registry.js';
 import { t } from '@studio/i18n';
 import { useGitStatusStore } from '../git-status/store.js';
 import { ignoreRefusal } from '../refusal.js';
+import { agentSetupCardVisible, projectsFootCard } from './agentSetupCta.js';
 import { discoverCardVisible } from './discoverCta.js';
+import { useFlag } from '../flags/store.js';
 import { gitCardPropsFor } from './gitCardProps.js';
 import { discoveredMetaFor, type DiscoveredWorktreeItem } from './DiscoveredWorktrees.js';
 import { ImportRefusalDialog } from './ImportRefusalBody.js';
+import { OpenRefusalDialog } from './OpenRefusalDialog.js';
 import { type ProjectGridItem } from './ProjectGrid.js';
 import { ProjectMenuItems, WorkspaceMenuItems } from './menus.js';
 import { ProjectsView } from './ProjectsView.js';
@@ -58,6 +61,9 @@ export interface ProjectsScreenProps {
   onCreateBlank: () => void;
 
   initialWorkspaceId?: string;
+
+  /** Absent, the agent setup card never shows: it has nowhere to lead (ONL-3480). */
+  onOpenAgentSetup?: () => void;
 }
 
 /** The Workspace wears its most recently opened Project's capture (ONL-2744). */
@@ -72,6 +78,7 @@ export function ProjectsScreen({
   onOpenProject,
   onCreateBlank,
   initialWorkspaceId,
+  onOpenAgentSetup,
 }: ProjectsScreenProps): React.JSX.Element {
   useFillWindowBar(PROJECTS_SLOTS);
   const workspaces = useProjectsStore((s) => s.workspaces);
@@ -88,12 +95,23 @@ export function ProjectsScreen({
       : { kind: 'recent' },
   );
   const [refusal, setRefusal] = useState<Refusal | null>(null);
-  const [importRefusal, setImportRefusal] = useState<ProjectImportRefusalReason | null>(null);
+  const [importRefusal, setImportRefusal] = useState<Extract<ProjectImportOutcome, { ok: false }> | null>(null);
+  const [openRefusal, setOpenRefusal] = useState<React.ComponentProps<typeof OpenRefusalDialog>['reason']>(null);
+  const createBlank = useCallback((): void => {
+    if (copyLimitReached === true) {
+      setOpenRefusal('at-limit');
+      return;
+    }
+    onCreateBlank();
+  }, [copyLimitReached, onCreateBlank]);
   const [removing, setRemoving] = useState<string[]>([]);
   const version = useAppInfoStore((state) => state.version);
   const isSettingsPrimed = useSettingsStore((state) => state.isPrimed);
   const isDiscoverResolved = useSettingsStore((state) => state.discoverCtaResolved);
   const isDiscoverResolvedInSession = useSettingsStore((state) => state.isDiscoverResolvedInSession);
+  const isAgentSetupEnabled = useFlag('outsideAgentSetup');
+  const isAgentSetupResolved = useSettingsStore((state) => state.agentSetupCardResolved);
+  const isAgentSetupResolvedInSession = useSettingsStore((state) => state.isAgentSetupResolvedInSession);
   const [renaming, setRenaming] = useState<Renaming | undefined>(undefined);
   const isMounted = useRef(true);
   useEffect(() => {
@@ -127,12 +145,22 @@ export function ProjectsScreen({
   /* Across every workspace, not the selected one: an empty workspace beside a full one is still a user who has something. */
   const hasProject = workspaces.some((workspace) => workspace.projects.length > 0);
 
-  const isDiscoverVisible = discoverCardVisible({
-    isPrimed: isSettingsPrimed,
-    hasProject,
-    isResolved: isDiscoverResolved,
-    isResolvedInSession: isDiscoverResolvedInSession,
+  const footCard = projectsFootCard({
+    agentSetup: agentSetupCardVisible({
+      isEnabled: isAgentSetupEnabled && onOpenAgentSetup !== undefined,
+      isPrimed: isSettingsPrimed,
+      isResolved: isAgentSetupResolved,
+      isResolvedInSession: isAgentSetupResolvedInSession,
+    }),
+    discover: discoverCardVisible({
+      isPrimed: isSettingsPrimed,
+      hasProject,
+      isResolved: isDiscoverResolved,
+      isResolvedInSession: isDiscoverResolvedInSession,
+    }),
   });
+  const isDiscoverVisible = footCard === 'discover';
+  const isAgentSetupVisible = footCard === 'agent-setup';
 
   /* Keyed on the card's visibility rather than on a render: a re-render that
      changes nothing a viewer sees is not a display (ONL-2443). */
@@ -140,6 +168,28 @@ export function ProjectsScreen({
     if (!isDiscoverVisible) return;
     studio().telemetryEvent({ event: 'discover_cta_shown', properties: {} });
   }, [isDiscoverVisible]);
+
+  useEffect(() => {
+    if (!isAgentSetupVisible) return;
+    studio().telemetryEvent({ event: 'agent_setup_card_shown', properties: {} });
+  }, [isAgentSetupVisible]);
+
+  const resolveAgentSetup = useCallback((outcome: AgentSetupCardOutcome): void => {
+    studio().telemetryEvent({ event: 'agent_setup_card_resolved', properties: { outcome } });
+    void useSettingsStore
+      .getState()
+      .resolveAgentSetupCard()
+      .catch(ignoreRefusal('projects', 'agent setup card resolve'));
+  }, []);
+
+  const openAgentSetup = useCallback((): void => {
+    resolveAgentSetup('opened');
+    onOpenAgentSetup?.();
+  }, [resolveAgentSetup, onOpenAgentSetup]);
+
+  const dismissAgentSetup = useCallback((): void => {
+    resolveAgentSetup('dismissed');
+  }, [resolveAgentSetup]);
 
   const commitRename = useCallback((req: RenameRequest): void => {
 
@@ -173,8 +223,9 @@ export function ProjectsScreen({
 
       if (useBlankCreateStore.getState().status.kind !== 'idle') return;
       const opened = await openProject(project.workspacePath);
+      if (!isMounted.current) return;
       if (opened.kind === 'failed') {
-
+        setOpenRefusal(opened.reason ?? 'failed');
         await refreshProjects();
         return;
       }
@@ -263,7 +314,7 @@ export function ProjectsScreen({
         .importWorktree({ handle, entryPoint })
         .catch(ignoreRefusal('projects', 'import worktree'));
       if (!result) return undefined;
-      if (!result.ok) setImportRefusal(result.reason);
+      if (!result.ok) setImportRefusal(result);
       return result;
     },
     [],
@@ -508,12 +559,15 @@ export function ProjectsScreen({
         onImportExisting={() => {
           void pickAndImport();
         }}
-        onCreateBlank={onCreateBlank}
+        onCreateBlank={createBlank}
         account={accountSlot('row')}
         {...(version !== undefined ? { version } : {})}
         isDiscoverVisible={isDiscoverVisible}
         onDiscoverStar={starDiscover}
         onDiscoverDismiss={dismissDiscover}
+        isAgentSetupVisible={isAgentSetupVisible}
+        onAgentSetupOpen={openAgentSetup}
+        onAgentSetupDismiss={dismissAgentSetup}
       />
 
       <RefusalDialog
@@ -523,15 +577,17 @@ export function ProjectsScreen({
         }}
         onCreateBlank={() => {
           setRefusal(null);
-          onCreateBlank();
+          createBlank();
         }}
       />
       <ImportRefusalDialog
-        reason={importRefusal}
+        detail={importRefusal?.detail}
+        reason={importRefusal?.reason ?? null}
         onDismiss={() => {
           setImportRefusal(null);
         }}
       />
+      <OpenRefusalDialog reason={openRefusal} onDismiss={() => { setOpenRefusal(null); }} />
     </>
   );
 }

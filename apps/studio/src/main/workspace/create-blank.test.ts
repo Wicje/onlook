@@ -1,7 +1,8 @@
 import { peekLinesForTesting, recordLinesForTesting, resetLogForTesting } from '../log/index.js';
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'bun:test';
+import { afterAll, describe, expect, it, spyOn } from 'bun:test';
+import * as workspaceGit from './git.js';
 import type { BlankCreateStage, WorkspaceCreated } from '@studio/events';
 import {
   bucketsIn,
@@ -13,11 +14,11 @@ import { resetCanvasRegistryCache } from '../canvas/registry.js';
 import { resetServerBookCache } from '../server/book.js';
 import type { InstallPlan, RunResult } from '../install/index.js';
 import { STATIC_ADAPTER, STATIC_FILES } from '../starter/adapters/static.js';
-import type { StarterAdapter } from '../starter/adapter.js';
+import { withPageFiles, type StarterAdapter } from '../starter/adapter.js';
 import { StarterFailure } from '../starter/failure.js';
 import { createCancelToken } from './cancel.js';
 import { createBlankProject, type BlankCreateDeps } from './create-blank.js';
-import { knownProject, listWorkspaces, resetWorkspaceCache } from './store.js';
+import { knownProject, listWorkspaces, resetWorkspaceCache, workspaceHeldOrigin } from './store.js';
 
 afterAll(() => {
   restoreWorkspaceRoot();
@@ -105,6 +106,26 @@ function expectNoPathIn(root: string, recorder: Recorder): void {
 }
 
 describe('the full sequence, offline and keyless', () => {
+  it('explains missing Git without raw output or machine checks and records its cause', async () => {
+    const root = useOwnWorkspaceRoot('git-missing');
+    const recorder = makeRecorder({ diagnoseFailure: async () => { throw new Error('must not diagnose known missing Git'); } });
+    const run = spyOn(workspaceGit, 'git').mockResolvedValue({
+      ok: false, out: '', err: 'Host executable not found in trusted PATH', timedOut: false, missing: true, exitCode: null,
+    });
+    try {
+      const result = await createBlankProject({ entryPoint: 'projects' }, recorder.deps);
+      expect(result).toEqual({
+        ok: false, stage: 'setting-up', canceled: false, cause: 'git_not_found',
+      });
+      expect(recorder.captured[1]?.properties).toMatchObject({ failure_step: 'git_init', failure_cause: 'git_not_found' });
+      expect(recorder.announced).toEqual([]);
+      expect(recorder.calls).not.toContain('spawn');
+      expect(bucketsIn(root)).toEqual([]);
+      expectNoPathIn(root, recorder);
+    } finally {
+      run.mockRestore();
+    }
+  });
   it('does not diagnose a canceled create as a machine failure', async () => {
     useOwnWorkspaceRoot('canceled-machine-diagnosis');
     let diagnoses = 0;
@@ -714,6 +735,36 @@ describe('failure and cancel — residue-free, answered after rollback', () => {
       expect(peekLinesForTesting().filter((line) => line.msg === 'blank creation failed')).toEqual([]);
     } finally {
       resetLogForTesting();
+    }
+  });
+});
+
+describe("a blank Project made from an outside agent's first page", () => {
+  it('holds the agent\'s files in its first commit, under a short bucket and the name it was given', async () => {
+    const root = useOwnWorkspaceRoot('outside-agent');
+    const recorder = makeRecorder({ adapter: async () => ({ adapter: withPageFiles(STATIC_ADAPTER, { 'index.html': '<h1>Pocket Synth</h1>' }) }) });
+    const result = await createBlankProject({ entryPoint: 'outside-agent', workspaceName: 'pocket-synth', displayName: 'Pocket Synth' }, recorder.deps);
+    if (!result.ok) throw new Error(`creation failed: ${JSON.stringify(result)}`);
+    const { workspace } = result;
+    expect(workspace.workspacePath).toMatch(/\/blank-[a-z0-9]{6}\/pocket-synth$/);
+    expect(workspace.workspacePath.startsWith(root)).toBe(true);
+    expect(workspace.branchName).toBe('onlook/pocket-synth');
+    expect(workspace).toMatchObject({ displayName: 'Pocket Synth', displayNameSource: 'agent', origin: 'blank' });
+    expect(workspaceHeldOrigin(workspace)).toBe('blank');
+    expect(readFileSync(join(workspace.workspacePath, 'index.html'), 'utf8')).toBe('<h1>Pocket Synth</h1>');
+    expect(readFileSync(join(workspace.workspacePath, 'server.mjs'), 'utf8')).toBe(STATIC_FILES['server.mjs']!);
+    expect(existsSync(join(workspace.workspacePath, 'style.css'))).toBe(false);
+    const status = await workspaceGit.git(workspace.workspacePath, ['status', '--porcelain']);
+    expect(status).toMatchObject({ ok: true, out: '' });
+    expect(recorder.captured.map(({ properties }) => properties['entry_point'])).toEqual(['outside-agent', 'outside-agent']);
+  });
+
+  it('draws a name when the one given is not a plain folder name', async () => {
+    useOwnWorkspaceRoot('outside-agent-bad-name');
+    for (const workspaceName of ['../escape', 'source', 'Pocket Synth', 'con', 'nul', 'com1', 'lpt9']) {
+      const result = await createBlankProject({ entryPoint: 'outside-agent', workspaceName }, makeRecorder().deps);
+      if (!result.ok) throw new Error(`creation failed: ${JSON.stringify(result)}`);
+      expect(result.workspace.workspaceName).toMatch(/^[a-z]+-[a-z]+$/);
     }
   });
 });

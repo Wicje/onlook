@@ -5,12 +5,13 @@ import { projectCreations } from '../workspace/create-project.js';
 import { needsTelling } from './assignment.js';
 import type { TabBook } from './book.js';
 import { logger } from './log.js';
-import { awaitsFirstPaint, isWatched } from './presentation-machine.js';
+import { awaitsFirstPaint } from './presentation-machine.js';
 import type { TabPresence } from './presence.js';
 import type { TabPresentation } from './presentation.js';
 import { tabSelected, type TabSelectMethod } from './telemetry.js';
 import type { TabViewPool } from './view-pool.js';
 import type { TabWindow } from './window.js';
+import { noteAgentBroughtTab, notePersonSwitchedTab } from './signals.js';
 
 export interface TabActivationPort {
   /** The selection left this Tab; a Settings request it had not taken goes with the person. */
@@ -29,7 +30,7 @@ export class TabActivation {
 
   /** Counts presses, so a wake that finishes after a later press does not select its Tab. */
   private activation = 0;
-  private wakingId: string | undefined;
+  private wake: { phase: 'idle' } | { phase: 'waking'; run: number; tabId: string; forPerson: boolean } = { phase: 'idle' };
 
   constructor(book: TabBook, window: TabWindow, views: TabViewPool, presentation: TabPresentation, presence: TabPresence, port: TabActivationPort) {
     this.book = book;
@@ -42,32 +43,49 @@ export class TabActivation {
 
   /** The Tab a press is waking from sleep, until it is awake or another press takes over. */
   get wakingTabId(): string | undefined {
-    return this.wakingId;
+    return this.wake.phase === 'waking' ? this.wake.tabId : undefined;
+  }
+
+  /** The person's own press is still waking its Tab, so an agent's reveal would be dropped. */
+  get holdsAgentReveals(): boolean {
+    return this.wake.phase === 'waking' && this.wake.forPerson && this.book.hasTab(this.wake.tabId);
+  }
+
+  private supersedeWake(): number {
+    this.wake = { phase: 'idle' };
+    return ++this.activation;
+  }
+
+  private finishWake(run: number, tabId: string): boolean {
+    if (this.wake.phase !== 'waking' || this.wake.run !== run) return false;
+    this.wake = { phase: 'idle' };
+    return this.book.hasTab(tabId);
   }
 
   /** `setVisible`, never detach/attach: a view once `setVisible(false)` stays invisible through every later `addChildView`, with no error (ONL-2201). */
   activate(id: string, method: TabSelectMethod = 'click', tookSpare = false): void {
-    const activation = ++this.activation;
-    this.wakingId = undefined;
+    if (method === 'agent' && this.holdsAgentReveals) return;
+    const activation = this.supersedeWake();
     const incoming = this.book.tabById(id);
     if (!incoming) return;
     this.presentation.pressed(incoming);
     // A press on the already-selected Tab re-requests its frame now, instead of waiting out the deadline (ONL-3121).
     if (this.book.selectedId === id) {
       this.presentation.present();
-      this.presentation.requestFirstPaint(incoming);
+      if (!awaitsFirstPaint(incoming)) this.presentation.requestFirstPaint(incoming);
       return;
     }
     if (incoming.idle !== undefined) {
-      this.wakingId = id;
+      this.wake = { phase: 'waking', run: activation, tabId: id, forPerson: method !== 'agent' };
       this.views.noteActivity(id);
+      const woke = (): boolean => {
+        return this.finishWake(activation, id) && this.book.tabById(id) === incoming;
+      };
       void this.views.resume(incoming).then(() => {
-        if (activation !== this.activation || this.book.tabById(id) !== incoming) return;
-        this.activate(id, method, tookSpare);
+        if (woke()) this.activate(id, method, tookSpare);
       }).catch((error: unknown) => {
         logger.warn('resuming an idle tab failed', { tab_id: id, error });
-        if (activation !== this.activation || this.book.tabById(id) !== incoming) return;
-        if (this.book.decisionsFor(incoming).isBusy || hasUnsavedCode(incoming.view?.webContents.id)) return;
+        if (!woke() || this.book.decisionsFor(incoming).isBusy || hasUnsavedCode(incoming.view?.webContents.id)) return;
         this.views.teardown(id);
         this.activate(id, method, tookSpare);
       });
@@ -75,6 +93,8 @@ export class TabActivation {
     }
     const outgoing = this.book.selectedId === undefined ? undefined : this.book.tabById(this.book.selectedId);
     capture('tab_selected', tabSelected({ from: outgoing, to: incoming, openCount: this.book.openTabCount, method }, resolveWorkspaceTelemetryId));
+    if (method === 'agent') noteAgentBroughtTab();
+    else notePersonSwitchedTab();
     // While the leaving tab's guests are still live; the gate declines it if nothing changed (ONL-2471).
     captureThumbnailOnLeave(outgoing?.workspacePath);
 
@@ -87,15 +107,11 @@ export class TabActivation {
     const wasWarmed = tab.warming !== undefined;
     const leavingId = this.book.selectedId;
     this.book.select(tab.id);
-    // A Tab still watched for its first frame but no longer held back goes straight to its loading ground.
-    if (isWatched(tab) && !awaitsFirstPaint(tab)) {
-      this.presentation.showLoading(tab);
-      this.presentation.requestFirstPaint(tab);
-    } else this.presentation.present();
+    this.presentation.present();
     // After the reveal, which reads the warm's phase to decide whether this view has a frame to show; the press is still what ends the warm.
     this.presentation.forgetWarm(tab);
     this.port.followSettingsRequest(leavingId);
-    if (needsTelling({ wasCold, tookSpare, wasWarmedCold: wasWarmed, isCreating: projectCreations.inFlight(tab.id) })) {
+    if (!this.presentation.promoteRestored(tab) && needsTelling({ wasCold, tookSpare, wasWarmedCold: wasWarmed, isCreating: projectCreations.inFlight(tab.id) })) {
       this.presentation.assign(tab);
     }
     // The acknowledgement lands in the RECORD: hiding the dot in the renderer alone brings it back on the next switch away (ONL-2364).

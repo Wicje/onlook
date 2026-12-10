@@ -8,9 +8,105 @@ import type {
   ToolStatus,
 } from './events.js';
 import { isElementEvidence } from './elements.js';
-import { foldSessionState, resendOfLastPrompt } from './session-state.js';
+import type { ModelSelection } from './models.js';
+import { createSessionProjection, foldSessionState as replaySessionState, resendOfLastPrompt } from './session-state.js';
 import { retriesAsSetupAsk, SETUP_REPAIR_CONTEXT_OPENING } from './project-setup.js';
 import { rateLimitHit } from './events.js';
+
+function foldSessionState(events: readonly StudioEvent[]): SessionState {
+  const expected = replaySessionState(events);
+  const projection = createSessionProjection();
+  let incremental = projection.append([]);
+  for (const event of events) incremental = projection.append([event]);
+  expect(incremental).toEqual(expected);
+  return expected;
+}
+
+it('tracks pending progress from turn acceptance, survives empty blocks, and keeps the current owner', () => {
+  const events = log(
+    { type: 'turn.started', turnId: 'first' },
+    { type: 'message.user', turnId: 'first', text: 'Start the app', origin: 'studio' },
+    { type: 'text.start', blockId: 'empty' },
+  );
+  expect(foldSessionState(events).turnProgress).toEqual({ turnId: 'first', phase: 'pending' });
+  events.push(...log({ type: 'turn.status', turnId: 'first', status: 'compacting' }));
+  expect(foldSessionState(events).turnProgress).toEqual({ turnId: 'first', phase: 'compacting' });
+  events.push(...log({ type: 'turn.started', turnId: 'second' }, { type: 'turn.status', turnId: 'first', status: 'compacting' }));
+  expect(foldSessionState(events).turnProgress).toEqual({ turnId: 'second', phase: 'pending' });
+  events.push(...log({ type: 'text.delta', blockId: 'new', delta: 'Ready' }));
+  expect(foldSessionState(events).turnProgress).toEqual({ turnId: 'second', phase: 'responding' });
+  events.push(...log({ type: 'turn.ended', turnId: 'second', stopReason: 'interrupted' }, { type: 'turn.status', turnId: 'second', status: 'requesting' }));
+  expect(foldSessionState(events).turnProgress).toBeUndefined();
+});
+
+it('keeps progress identity until its phase changes', () => {
+  const projection = createSessionProjection();
+  const events = log(
+    { type: 'turn.started', turnId: 'current' },
+    { type: 'turn.status', turnId: 'current', status: 'requesting' },
+    { type: 'text.start', blockId: 'answer' },
+    { type: 'text.delta', blockId: 'answer', delta: 'Ready' },
+    { type: 'text.delta', blockId: 'answer', delta: ' now' },
+    { type: 'text.end', blockId: 'answer', text: 'Ready now' },
+  );
+  const waiting = projection.append(events.slice(0, 1)).turnProgress;
+  expect(projection.append(events.slice(1, 3)).turnProgress).toBe(waiting);
+  const responding = projection.append(events.slice(3, 4)).turnProgress;
+  expect(responding).not.toBe(waiting);
+  expect(projection.append(events.slice(4)).turnProgress).toBe(responding);
+});
+
+it.each(['requesting', 'compacting', null] as const)('does not return to %s after the turn starts responding', (status) => {
+  const projection = createSessionProjection();
+  const state = projection.append(log(
+    { type: 'turn.started', turnId: 'current' },
+    { type: 'text.start', blockId: 'answer' },
+    { type: 'text.delta', blockId: 'answer', delta: 'Ready' },
+  ));
+  expect(state.turnProgress).toEqual({ turnId: 'current', phase: 'responding' });
+  expect(projection.append(log({ type: 'turn.status', turnId: 'current', status })).turnProgress).toBe(state.turnProgress);
+});
+
+it.each(['requesting', null] as const)('clears compaction to invisible pending progress on %s', (status) => {
+  const state = foldSessionState(log(
+    { type: 'turn.started', turnId: 'current' },
+    { type: 'turn.status', turnId: 'current', status: 'compacting' },
+    { type: 'turn.status', turnId: 'current', status },
+  ));
+  expect(state.turnProgress).toEqual({ turnId: 'current', phase: 'pending' });
+});
+
+it('turn status is not activity for a silence notice or a standing retry', () => {
+  const events = log(
+    { type: 'turn.started', turnId: 'current' },
+    { type: 'session.retrying', attempt: 1, status: 529 },
+    { type: 'turn.status', turnId: 'current', status: 'compacting' },
+    { type: 'turn.status', turnId: 'current', status: 'requesting' },
+    { type: 'turn.status', turnId: 'current', status: null },
+  );
+  const state = foldSessionState(events);
+  expect(state.silentSince).toBe(events[0]?.ts);
+  expect(state.retryingSince).toBe(events[1]?.ts);
+  expect(state.retrying).toMatchObject({ attempt: 1, status: 529 });
+});
+
+it.each([
+  { name: 'tool-first response', events: [{ type: 'tool.start', toolCallId: 'read', name: 'Read', title: 'Read the page', kind: 'read', status: 'in_progress' }], phase: 'responding' },
+  { name: 'permission-first response', events: [{ type: 'permission.requested', requestId: 'permission', toolCallId: 'read', toolName: 'Read', options: [] }], phase: 'responding' },
+  { name: 'completed text', events: [{ type: 'text.start', blockId: 'answer' }, { type: 'text.end', blockId: 'answer', text: 'Ready' }], phase: 'responding' },
+  { name: 'completed thinking', events: [{ type: 'thinking.start', blockId: 'thought' }, { type: 'thinking.end', blockId: 'thought', text: 'Checking the layout' }], phase: 'responding' },
+  { name: 'empty completed text', events: [{ type: 'text.start', blockId: 'answer' }, { type: 'text.end', blockId: 'answer', text: '' }], phase: 'compacting' },
+  { name: 'session failure', events: [{ type: 'session.error', message: 'The request failed' }], phase: undefined },
+  { name: 'session end', events: [{ type: 'session.ended', reason: 'completed' }], phase: undefined },
+  { name: 'another turn ending', events: [{ type: 'turn.ended', turnId: 'earlier' }], phase: 'compacting' },
+] satisfies { name: string; events: Input[]; phase: NonNullable<SessionState['turnProgress']>['phase'] | undefined }[])('tracks progress for $name', ({ events, phase }) => {
+  const state = foldSessionState(log(
+    { type: 'turn.started', turnId: 'current' },
+    { type: 'turn.status', turnId: 'current', status: 'compacting' },
+    ...events,
+  ));
+  expect(state.turnProgress).toEqual(phase === undefined ? undefined : { turnId: 'current', phase });
+});
 
 /** Distributive on purpose: a plain `Omit<StudioEvent, …>` collapses the union and lets a fixture omit `toolCallId`. */
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -128,8 +224,19 @@ describe('stopped-turn resume state', () => {
     expect(foldSessionState(log({ type: 'session.ended', reason: 'interrupted' }, { type: 'message.user', turnId: 'next', text: 'continue', origin: 'studio' })).interrupted).toBe(false);
   });
 
+  it.each(['interrupted', 'aborted'])('clears a prior %s ending when the next turn starts', (stopReason) => {
+    const state = foldSessionState(log(
+      { type: 'turn.ended', turnId: 'previous', stopReason },
+      { type: 'message.user', turnId: 'current', text: 'Describe the layout', origin: 'user' },
+      { type: 'turn.started', turnId: 'current' },
+    ));
+    expect(state.interrupted).toBe(false);
+    expect(state.turnProgress).toEqual({ turnId: 'current', phase: 'pending' });
+  });
+
   it('recognizes interrupted turn results on both Harnesses and does not lose them on orderly shutdown', () => {
     expect(foldSessionState(log({ type: 'turn.ended', turnId: 't1', stopReason: 'interrupted' }, { type: 'session.ended', reason: 'completed' })).interrupted).toBe(true);
+    expect(foldSessionState(log({ type: 'turn.ended', turnId: 't1', stopReason: 'aborted' }, { type: 'session.ended', reason: 'completed' })).interrupted).toBe(true);
     expect(foldSessionState(log({ type: 'turn.ended', turnId: 't1', stopReason: 'completed' })).interrupted).toBe(false);
     expect(foldSessionState(log({ type: 'turn.ended', turnId: 't1', stopReason: 'failed' })).interrupted).toBe(false);
   });
@@ -168,11 +275,11 @@ describe('dismissed question transcript (ONL-2901)', () => {
     expect(questionCall(state)?.permission).toBeUndefined();
   });
 
-  it('leaves the turn a dismissal interrupted with nothing to resume', () => {
+  it.each(['interrupted', 'aborted'])('leaves a dismissed %s turn with nothing to resume', (stopReason) => {
     const events = log(
       ...asked,
       { type: 'permission.resolved', requestId: 'r1', toolCallId: 'q1', outcome: 'canceled', dismissed: true },
-      { type: 'turn.ended', turnId: 't1', stopReason: 'interrupted' },
+      { type: 'turn.ended', turnId: 't1', stopReason },
       { type: 'session.ended', reason: 'interrupted' },
     );
     expect(foldSessionState(events).interrupted).toBe(false);
@@ -570,25 +677,92 @@ describe('session.settings', () => {
       { value: 'sonnet', displayName: 'Sonnet' },
     ];
     const events = log(
-      { type: 'session.settings', models, model: 'opus', effort: 'high' },
-      { type: 'session.settings', model: 'sonnet' },
+      { type: 'session.settings', models, modelSelection: { kind: 'picked', model: 'opus' }, effort: 'high' },
+      { type: 'session.settings', modelSelection: { kind: 'picked', model: 'sonnet' } },
       { type: 'session.settings', effort: null },
     );
 
     const first = foldSessionState(events.slice(0, 1));
-    expect(first.model).toBe('opus');
+    expect(first.modelSelection).toEqual({ kind: 'picked', model: 'opus' });
     expect(first.effort).toBe('high');
     expect(first.models).toHaveLength(2);
 
     const modelChanged = foldSessionState(events.slice(0, 2));
-    expect(modelChanged.model).toBe('sonnet');
+    expect(modelChanged.modelSelection).toEqual({ kind: 'picked', model: 'sonnet' });
     expect(modelChanged.effort).toBe('high');
     expect(modelChanged.models).toHaveLength(2);
 
     const effortCleared = foldSessionState(events);
     expect(effortCleared.effort).toBeUndefined();
-    expect(effortCleared.model).toBe('sonnet');
+    expect(effortCleared.modelSelection).toEqual({ kind: 'picked', model: 'sonnet' });
     expect(effortCleared.models).toHaveLength(2);
+  });
+});
+
+describe('model selection', () => {
+  const selections: ModelSelection[] = [
+    { kind: 'picked', model: 'model-a' },
+    { kind: 'default' },
+    { kind: 'default', resolved: 'model-b' },
+  ];
+
+  it('starts with an explicit unresolved provider default before any catalog arrives', () => {
+    expect(foldSessionState([]).modelSelection).toEqual({ kind: 'default' });
+    const state = foldSessionState(log({ type: 'session.settings', models: [{ value: 'model-a', displayName: 'Model A' }] }));
+    expect(state.modelSelection).toEqual({ kind: 'default' });
+  });
+
+  for (const type of ['session.settings', 'session.started'] as const) {
+    it(`${type} applies explicit selections, including unresolved and resolved resets`, () => {
+      for (const modelSelection of selections) {
+        const events = log(
+          { type: 'session.settings', modelSelection: { kind: 'picked', model: 'model-before' } },
+          { type, cwd: '/workspace', modelSelection },
+        );
+        expect(foldSessionState(events).modelSelection).toEqual(modelSelection);
+      }
+    });
+
+    it(`${type} without a selection preserves picked and default states`, () => {
+      for (const modelSelection of selections) {
+        const events = log(
+          { type: 'session.settings', modelSelection },
+          { type, cwd: '/workspace' },
+        );
+        expect(foldSessionState(events).modelSelection).toEqual(modelSelection);
+      }
+    });
+  }
+
+  it('does not infer or clear a selection from catalog success, missing defaults, or empty catalogs', () => {
+    const catalogs: ModelChoice[][] = [
+      [{ value: 'default', resolvedModel: 'catalog-model', displayName: 'Default' }],
+      [{ value: 'model-a', displayName: 'Model A' }],
+      [],
+    ];
+    for (const modelSelection of selections) {
+      for (const models of catalogs) {
+        const events = log(
+          { type: 'session.settings', modelSelection },
+          { type: 'session.settings', models },
+        );
+        const state = foldSessionState(events);
+        expect(state.modelSelection).toEqual(modelSelection);
+        expect(state.models).toEqual(models);
+      }
+    }
+  });
+
+  it('replays a reset and later resolution without an unrelated start blanking them', () => {
+    const events = log(
+      { type: 'session.settings', modelSelection: { kind: 'picked', model: 'model-a' } },
+      { type: 'session.settings', modelSelection: { kind: 'default' } },
+      { type: 'session.started', cwd: '/workspace' },
+      { type: 'session.settings', modelSelection: { kind: 'default', resolved: 'model-b' } },
+      { type: 'session.started', cwd: '/workspace' },
+    );
+    expect(foldSessionState(events.slice(0, 3)).modelSelection).toEqual({ kind: 'default' });
+    expect(foldSessionState(events).modelSelection).toEqual({ kind: 'default', resolved: 'model-b' });
   });
 });
 
@@ -963,6 +1137,74 @@ describe('the mid-turn delivery chip (ONL-2180)', () => {
   });
 });
 
+describe('steered messages at pickup (ONL-3306)', () => {
+  const sent: Input[] = [
+    { type: 'turn.started', turnId: 'turn' },
+    { type: 'message.user', turnId: 'turn', text: 'Review the layout' },
+    startTool('read'),
+    { type: 'message.user', turnId: 'turn', messageId: 'steer', text: 'Use warmer colors', delivery: 'steering' },
+    startTool('inspect'),
+  ];
+
+  it('keeps a pending steer visible below continuing work without splitting the tool group', () => {
+    const state = foldSessionState(log(...sent));
+    expect(kinds(state)).toEqual(['user', 'tools', 'user']);
+    expect(state.items[1]).toMatchObject({ calls: [{ toolCallId: 'read' }, { toolCallId: 'inspect' }] });
+    expect(state.items[2]).toMatchObject({ text: 'Use warmer colors', delivery: 'steering' });
+  });
+
+  it('anchors the steer at pickup before the response and new tools, including on replay', () => {
+    const events = log(
+      ...sent,
+      { type: 'message.delivery', messageId: 'steer', outcome: 'delivered' },
+      { type: 'text.start', blockId: 'answer' },
+      { type: 'text.delta', blockId: 'answer', delta: 'I will use warmer colors.' },
+      startTool('edit'),
+      { type: 'message.delivery', messageId: 'steer', outcome: 'delivered' },
+    );
+    const state = foldSessionState(events);
+    expect(kinds(state)).toEqual(['user', 'tools', 'user', 'assistant-text', 'tools']);
+    expect(state.items[2]).toMatchObject({ id: 'e4', text: 'Use warmer colors', joinsTurn: true });
+    expect(state.items[2]).not.toHaveProperty('delivery');
+    expect(state.items[3]).toMatchObject({ text: 'I will use warmer colors.' });
+    expect(foldSessionState(JSON.parse(JSON.stringify(events)) as StudioEvent[])).toEqual(state);
+  });
+
+  it('preserves multiple steers, their metadata and the outcome of a stopped turn', () => {
+    const attachments = [{ id: 'reference', mediaType: 'image/png' as const }];
+    const state = foldSessionState(log(
+      ...sent,
+      { type: 'message.user', turnId: 'turn', messageId: 'next', text: 'Keep the spacing', attachments, context: 'Selected heading', delivery: 'steering' },
+      { type: 'message.delivery', messageId: 'steer', outcome: 'delivered' },
+      startTool('edit'),
+      { type: 'message.delivery', messageId: 'next', outcome: 'discarded' },
+    ));
+    expect(kinds(state)).toEqual(['user', 'tools', 'user', 'tools', 'user']);
+    expect(state.items[2]).toMatchObject({ text: 'Use warmer colors' });
+    expect(state.items[4]).toMatchObject({ text: 'Keep the spacing', attachments, context: 'Selected heading', delivery: 'discarded' });
+  });
+
+  it('keeps streaming text and thinking indices valid while steers await pickup', () => {
+    const state = foldSessionState(log(
+      { type: 'turn.started', turnId: 'turn' },
+      { type: 'thinking.start', blockId: 'thought' },
+      { type: 'text.start', blockId: 'answer' },
+      { type: 'message.user', turnId: 'turn', messageId: 'first', text: 'Warmer colors', delivery: 'steering' },
+      { type: 'thinking.delta', blockId: 'thought', delta: 'Still checking' },
+      { type: 'text.delta', blockId: 'answer', delta: 'Checking the layout.' },
+      { type: 'message.user', turnId: 'turn', messageId: 'second', text: 'More spacing', delivery: 'steering' },
+      { type: 'message.delivery', messageId: 'first', outcome: 'delivered' },
+      { type: 'message.delivery', messageId: 'second', outcome: 'delivered' },
+      { type: 'text.end', blockId: 'answer', text: 'Checking the layout.' },
+    ));
+    expect(kinds(state)).toEqual(['assistant-thinking', 'assistant-text', 'user', 'user']);
+    expect(state.items[0]).toMatchObject({ text: 'Still checking', isStreaming: false });
+    expect(state.items[1]).toMatchObject({ text: 'Checking the layout.', isStreaming: false });
+    expect(state.items[2]).toMatchObject({ text: 'Warmer colors' });
+    expect(state.items[3]).toMatchObject({ text: 'More spacing' });
+  });
+});
+
 describe('an event type this fold does not know (ONL-2353)', () => {
   it('is recorded once per type and leaves the transcript as it was', () => {
     const known: StudioEvent = { type: 'turn.started', turnId: 't1', sessionId: 's1', eventId: 'e1', seq: 1, ts: 0 };
@@ -1102,7 +1344,7 @@ describe('the anchor a turn that has heard nothing leaves (ONL-2491)', () => {
     const events = log(
       { type: 'turn.started', turnId: 't1' },
       { type: 'message.user', turnId: 't1', text: 'make the header blue' },
-      { type: 'session.settings', model: 'claude-opus-5' },
+      { type: 'session.settings', modelSelection: { kind: 'picked', model: 'claude-opus-5' } },
       { type: 'session.started', cwd: '/w' },
     );
 

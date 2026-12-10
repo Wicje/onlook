@@ -16,7 +16,8 @@ import {
 import { noteBrowserOpen, noteNoActionPress, queuedActionFor, takeBackFor, useGitStatusStore } from '../git-status/store.js';
 import { t } from '@studio/i18n';
 import { abandonProject } from '../workspace/session.js';
-import { sessionCovered, useWorkspaceStore } from '../workspace/store.js';
+import { projectChatOff, sessionCovered, useIsInPlace, useWorkspaceStore } from '../workspace/store.js';
+import { useFlag } from '../flags/store.js';
 import { folderDecision } from './folderAction.js';
 import { useFillWindowBar } from './slots.js';
 import { studio } from '../bridge.js';
@@ -38,14 +39,20 @@ export function railStatusFor(state: {
 }
 
 export function EditorBarSlot({
-  onExitToProjects,
+  onExitToProjects, onConnectGithub, isExportOpen = false,
 }: {
   onExitToProjects: () => void;
+  onConnectGithub: () => void;
+  /** The export panel shares the right rail, so it stays open for an export where no chat runs. */
+  isExportOpen?: boolean;
 }): React.JSX.Element | null {
   useEffect(() => subscribeToAgent(), []);
 
   const worktreePath = useCanvasStore((state) => state.project?.path);
   const isSwitching = useWorkspaceStore(sessionCovered);
+  const isInPlace = useIsInPlace();
+  const inPlaceChat = useFlag('in-place-chat');
+  const isChatOff = useWorkspaceStore((state) => projectChatOff(state.workspace, inPlaceChat));
   const canSubmit = useAgentStore(pillCanSubmit);
   const isTurnRunning = useAgentStore((state) => state.isStreaming);
   const needsAttention = useAgentStore((state) => state.needsAttention);
@@ -62,7 +69,12 @@ export function EditorBarSlot({
     worktreePath === undefined ? undefined : state.held[worktreePath],
   );
   const pen = useAgentStore((state) => state.pen);
+  const failure = useGitStatusStore((state) => worktreePath === undefined ? undefined : state.failures[worktreePath]);
   const queuedAction = queuedActionFor(held, pen);
+
+  useEffect(() => {
+    if (isChatOff && !rightHidden && !isExportOpen) useCanvasStore.getState().setRail('right', true);
+  }, [isChatOff, rightHidden, isExportOpen]);
 
   const slots = useMemo((): ChromeSlots => {
     const next: ChromeSlots = {};
@@ -79,19 +91,21 @@ export function EditorBarSlot({
       left: leftHidden,
       right: rightHidden,
       ...(rightStatus === undefined ? {} : { rightStatus }),
+      ...(isChatOff ? { hasRight: false as const } : {}),
     };
-    next.git = {
+    if (!isInPlace) next.git = {
       ...(settled && row !== undefined ? { row } : {}),
       defaults,
       isWorking: settled && working !== undefined,
+      ...(settled && failure !== undefined ? { failure } : {}),
       ...(settled && working !== undefined ? { workingAction: working.action } : {}),
       canSubmit: settled && canSubmit,
       ...(settled && queuedAction !== undefined ? { queuedAction } : {}),
     };
     return next;
-  }, [isSwitching, worktreePath, row, defaults, working, queuedAction, canSubmit, isTurnRunning, needsAttention, leftHidden, rightHidden]);
+  }, [isSwitching, worktreePath, row, defaults, working, failure, queuedAction, canSubmit, isTurnRunning, needsAttention, leftHidden, rightHidden, isInPlace, isChatOff]);
 
-  useFillWindowBar(slots);
+  useFillWindowBar(slots, worktreePath !== undefined && !isSwitching ? 'live' : 'thawing');
 
   useEffect(() => {
     return studio().onChromeAction((action) => {
@@ -103,16 +117,20 @@ export function EditorBarSlot({
         return;
       }
       if (action.slot === 'rail') {
-        useCanvasStore.getState().toggleRail(action.side);
+        if (action.hidden === undefined) useCanvasStore.getState().toggleRail(action.side);
+        else useCanvasStore.getState().setRail(action.side, action.hidden);
         return;
       }
       if (worktreePath === undefined) return;
       const store = useGitStatusStore.getState();
       const state = pillStateOf(row, defaults, working !== undefined, working?.action);
       const base = row?.measurement.baseBranch ?? '';
+      const connectViaBrowser = row?.measurement.connectViaBrowser === true;
 
       const dispatch = (result: GitClickResult): void => {
-        if (result.kind === 'open-browser') {
+        if (result.kind === 'connect-github') {
+          onConnectGithub();
+        } else if (result.kind === 'open-browser') {
           noteBrowserOpen(worktreePath);
           window.open(result.url, '_blank', 'noopener');
         } else if (result.kind === 'send') {
@@ -127,11 +145,11 @@ export function EditorBarSlot({
           void store.click(worktreePath, takeBack.action, takeBack.text, pen);
           return;
         }
-        if (working !== undefined || actionFor(state, canSubmit).kind === 'none') {
+        if (working !== undefined || actionFor(state, canSubmit, connectViaBrowser).kind === 'none') {
           noteNoActionPress(worktreePath, working !== undefined ? 'working' : promptKeyFor(state) === undefined ? 'passive-state' : 'agent-unavailable');
           return;
         }
-        dispatch(actionFor(state, canSubmit));
+        dispatch(actionFor(state, canSubmit, connectViaBrowser));
         return;
       }
       const option = action.option as GitDropdownOption;
@@ -139,7 +157,7 @@ export function EditorBarSlot({
       else if (isReadyOption(option)) void store.setDefault({ ready: option });
       dispatch(pickFor(state, option, canSubmit));
     });
-  }, [onExitToProjects, isSwitching, worktreePath, row, defaults, working, canSubmit]);
+  }, [onExitToProjects, onConnectGithub, isSwitching, worktreePath, row, defaults, working, canSubmit]);
 
   return null;
 }

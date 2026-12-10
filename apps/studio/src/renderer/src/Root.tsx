@@ -1,4 +1,4 @@
-import { lazy, useCallback, useEffect, useState } from 'react';
+import { lazy, useCallback, useEffect, useRef, useState } from 'react';
 import type { HarnessId, LaunchLocation, ProjectCreateState, TabAssignment, WorkspaceCreated } from '@studio/events';
 import { VStack } from '@astryxdesign/core/Layout';
 
@@ -14,7 +14,7 @@ import { useProjectCreateStore } from './create/projectCreate.js';
 import { applyCreateScreen, commitFirstScreen, screenForCreate, type Screen } from './activation/advance.js';
 import { primeAppInfo } from './app/store.js';
 import { capable } from './capabilities.js';
-import { primeFlags } from './flags/store.js';
+import { primeFlags, useFlag } from './flags/store.js';
 import { heldProjectPath, parkedAssignment } from './heldProject.js';
 import { ParkedTab } from './ParkedScreen.js';
 import { BIRTH_PURPOSE, BIRTH_REQUIRES_SESSION, TAB_ID } from './tabIdentity.js';
@@ -27,11 +27,11 @@ import { primeProjects } from './projects/store.js';
 import { primeArtifactListing } from './canvas/artifact/listing.js';
 import { ReportDialog } from './report/ReportDialog.js';
 import { SettingsDialog } from './settings/SettingsDialog.js';
-import { openSettings } from './settings/settingsDialogStore.js';
+import { openSettings, useSettingsDialogStore } from './settings/settingsDialogStore.js';
 import { primeSettings, useSettingsStore } from './settings/store.js';
 import { ConsentGate } from './telemetry/Consent.js';
-import { primeGitStatus, watchOpenWorktree } from './git-status/store.js';
-import { BlendedWindowBar } from './topbar/slots.js';
+import { noteGitStatusAssignment, primeGitStatus, watchOpenWorktree } from './git-status/store.js';
+import { BlendedWindowBar, WindowBarPhaseContext } from './topbar/slots.js';
 import { WindowFrame } from './topbar/WindowFrame.js';
 import {
   beginCreate,
@@ -42,7 +42,7 @@ import {
   joinCreate,
   leaveProject,
   openCreated,
-  openProject,
+  openAssignedProject,
 } from './workspace/session.js';
 import { useWorkspaceStore } from './workspace/store.js';
 import { useTabNotices } from './notifications/NotificationSurfaces.js';
@@ -50,10 +50,14 @@ import { useSurface } from './activation/useSurface.js';
 import { ReadyToPresent } from './activation/ReadyToPresent.js';
 import { ScreenLoadingBoundary } from './activation/ScreenLoadingBoundary.js';
 import { LoginAside } from './login/LoginAside.js';
+import { TourSceneShot } from './login/LoginConcepts.js';
 import { screenSurface } from './activation/surfaces.js';
 import { primeGithub, watchGithub } from './github-import/store.js';
 import { chooseHelp } from './rail/helpMenuRows.js';
 import { studio } from './bridge.js';
+import { AgentAppsDialogHost } from './agent/AgentAppsDialogHost.js';
+import { openAgentSetup } from './agent/agentApps.js';
+import { useShortcut } from './shortcuts/index.js';
 
 /* Module scope: the session is the tab's, not a component's, and every screen below opens projects through it. */
 installProjectSession({ ...canvasSessionSurface, clearCode });
@@ -62,6 +66,10 @@ const AccessBoundary = capable('account') ? lazy(() => import('./cloud/AccessBou
 
 export function Root(): React.JSX.Element {
   useTabNotices();
+  const isAgentSetupOn = useFlag('outsideAgentSetup');
+  const agentAppCompletion = useRef<Promise<void>>(Promise.resolve());
+  useShortcut('ui.nav-back', () => studio().navBack());
+  useShortcut('ui.nav-forward', () => studio().navForward());
   const consent = useSettingsStore((state) => state.telemetryConsent);
   const needsConsent = import.meta.env.RENDERER_VITE_ONLOOK_CLOUD === 'false'
     && import.meta.env.RENDERER_VITE_TELEMETRY !== 'false'
@@ -71,14 +79,14 @@ export function Root(): React.JSX.Element {
   );
   useSurface('screen', screenSurface(screen.kind));
   /** `failed` sends a scaffold home; `stale` leaves the screen to the newer run (ONL-2593). */
-  const prepareAssigned = useCallback(async (workspacePath: string): Promise<Screen | 'failed' | 'stale'> => {
-    const opened = await openProject(workspacePath);
+  const prepareAssigned = useCallback(async (workspacePath: string, background = false): Promise<Screen | 'failed' | 'stale'> => {
+    const opened = await openAssignedProject(workspacePath, background);
     if (opened.kind === 'ready') return { kind: 'editor', restored: opened.workspace };
     return opened.kind === 'failed' ? 'failed' : 'stale';
   }, []);
 
-  const openAssigned = useCallback(async (workspacePath: string): Promise<void> => {
-    const next = await prepareAssigned(workspacePath);
+  const openAssigned = useCallback(async (workspacePath: string, background = false): Promise<void> => {
+    const next = await prepareAssigned(workspacePath, background);
     if (next === 'stale') return;
     /* The scaffold has no exit: an unopenable assignment would leave dead rails forever (ONL-2318). Only off the scaffold: an assignment must not land over a gate this view already committed. */
     setScreen((current) => (current.kind === 'parked' ? (next === 'failed' ? { kind: 'projects' } : next) : current));
@@ -108,7 +116,7 @@ export function Root(): React.JSX.Element {
   useEffect(() => {
     const take = (): void => {
       void studio().takeDraftRequest().then((isRequested) => {
-        if (isRequested) startBlankCreate('projects', landBlank, true);
+        if (isRequested) startBlankCreate('projects', landBlank);
       }, ignoreRefusal('projects', 'draft request'));
     };
     const unsubscribe = studio().onDraftRequested(take);
@@ -131,6 +139,13 @@ export function Root(): React.JSX.Element {
     };
     take();
     return studio().onSettingsOpen(take);
+  }, []);
+
+  useEffect(() => {
+    studio().settingsShown(useSettingsDialogStore.getState().isOpen);
+    return useSettingsDialogStore.subscribe((state, before) => {
+      if (state.isOpen !== before.isOpen) studio().settingsShown(state.isOpen);
+    });
   }, []);
 
   useEffect(() => studio().onHelpAction((action) => chooseHelp(action, 'menu')), []);
@@ -189,7 +204,7 @@ export function Root(): React.JSX.Element {
         await settingsReady;
         if (!isActive) return;
         if (!onboardingState.hasOnboarded) {
-          commitFirst({ kind: 'onboarding' });
+          commitFirst({ kind: 'onboarding', ...('resumeAt' in onboardingState ? { resumeAt: onboardingState.resumeAt } : {}), ...('harness' in onboardingState ? { harness: onboardingState.harness } : {}) });
           return;
         }
 
@@ -238,11 +253,12 @@ export function Root(): React.JSX.Element {
     /* Idempotent: the pull covers a view minted before its listener exists, the push a spare promoted later (ONL-2318). */
     const applyAssignment = (assignment: TabAssignment): void => {
       if (assignment.tabId !== TAB_ID) return;
+      noteGitStatusAssignment(assignment);
       if (assignment.purpose === 'projects') {
         setScreen((current) => (current.kind === 'parked' ? { kind: 'projects' } : current));
         return;
       }
-      void openAssigned(assignment.workspacePath);
+      void openAssigned(assignment.workspacePath, assignment.restoring === true);
     };
     /* Registered synchronously: a tab mid-cut is assigned nothing (`assignment.ts`), and a listener attached after the read would miss its push. */
     const unsubscribeAssigned = studio().onTabAssigned(applyAssignment);
@@ -288,7 +304,18 @@ export function Root(): React.JSX.Element {
     if (screen.kind === 'onboarding') {
       return (
         <OnboardingFlow
+          startAt={screen.resumeAt}
+          resumeHarness={screen.harness}
           aside={<LoginAside />}
+          tryItScene={<TourSceneShot />}
+          onAgentAppReady={() => {
+            agentAppCompletion.current = studio().onboardingComplete({}).catch(ignoreRefusal('onboarding', 'complete'));
+          }}
+          onSkipToProjects={() => {
+            void agentAppCompletion.current.then(() => {
+              setScreen((current) => (current.kind === 'onboarding' ? { kind: 'projects' } : current));
+            });
+          }}
           onOpenExisting={(path) => {
             void prepareAssigned(path).then((next) => {
               if (next === 'stale' || next === 'failed') return;
@@ -326,6 +353,9 @@ export function Root(): React.JSX.Element {
             setScreen({ kind: 'editor', restored: workspace });
           }}
           onCreateBlank={createBlankFromProjects}
+          onOpenAgentSetup={() => {
+            openAgentSetup({ entryPoint: 'projects' });
+          }}
         />
       );
     }
@@ -350,14 +380,17 @@ export function Root(): React.JSX.Element {
       <ReportDialog />
       {/* Here, not in `App`: this returns the Projects Screen before `App` renders, so a mount there has no door on Projects. */}
       <SettingsDialog />
+      {isAgentSetupOn ? <AgentAppsDialogHost /> : null}
     </>
   );
 
   return (
     <WindowFrame>
+      <WindowBarPhaseContext value={screen.kind === 'pending' || screen.kind === 'parked' ? 'thawing' : 'live'}>
       {AccessBoundary !== null && screen.kind !== 'parked'
         ? <ScreenLoadingBoundary hasProjectScaffold={BIRTH_PURPOSE === 'parked'}><AccessBoundary requiresSession={BIRTH_REQUIRES_SESSION}>{content}</AccessBoundary></ScreenLoadingBoundary>
         : content}
+      </WindowBarPhaseContext>
     </WindowFrame>
   );
 }

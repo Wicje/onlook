@@ -9,6 +9,7 @@ import { isSameSetupFailure, projectSetupAskKind, type ProjectSetupDefinition, t
 import { t } from '@studio/i18n';
 import { canonicalPath } from '../lib/canonical-path.js';
 import { probePort } from '../server/probe.js';
+import { identifyListener } from '../server/owner.js';
 import { createProjectSetupService, type ProjectSetupDeps } from './runner.js';
 import { installationReusable } from './fingerprint.js';
 import { createSetupState } from './state.js';
@@ -80,7 +81,7 @@ async function externalServer(project: string, port: number) {
   child.once('error', (failure) => { error = failure; });
   const closed = new Promise<void>((done) => { child.once('close', () => done()); });
   try {
-    await waitFor(() => { if (error) throw error; return probePort(port); });
+    await waitFor(async () => { if (error) throw error; return (await identifyListener(port))?.pid === child.pid; });
     return { child, closed };
   } catch (failure) {
     child.kill('SIGKILL');
@@ -90,6 +91,89 @@ async function externalServer(project: string, port: number) {
 }
 
 describe('saved setup shell lifetime', () => {
+  it('stops and restarts a cooperative reconnected own app with one SIGTERM', async () => {
+    for (const action of ['stop', 'restart'] as const) {
+      const item = await fixture();
+      const serverPath = join(item.project, 'server.mjs');
+      writeFileSync(serverPath, readFileSync(serverPath, 'utf8').replace("process.on('SIGTERM',()=>{});", "process.on('SIGTERM',()=>{appendFileSync('server.stops','SIGTERM\\n');process.exit(0);});"));
+      const port = item.definition.servers[0]!.port;
+      const external = await externalServer(item.project, port);
+      try {
+        const started = await item.service.run(item.project, { action: 'start', serverIds: ['web'] });
+        assert.equal(started.ok, true, JSON.stringify(started));
+        const result = await item.service.run(item.project, { action, serverIds: ['web'] });
+        assert.equal(result.ok, true, JSON.stringify(result));
+        await external.closed;
+        assert.equal(external.child.exitCode, 0);
+        assert.equal(external.child.signalCode, null);
+        assert.equal(readFileSync(join(item.project, 'server.stops'), 'utf8'), 'SIGTERM\n');
+        assert.notEqual((await identifyListener(port))?.pid, external.child.pid);
+        if (action === 'restart') assert.equal(await probePort(port), true);
+        assert.equal(launchCount(item.project), action === 'restart' ? 2 : 1);
+        if (action === 'stop') {
+          assert.equal((await item.service.run(item.project, { action: 'start', serverIds: ['web'] })).ok, true);
+          assert.equal(launchCount(item.project), 2);
+          assert.equal(await probePort(port), true);
+        }
+      } finally {
+        external.child.kill('SIGKILL');
+        await external.closed;
+        await item.service.dispose();
+      }
+    }
+  });
+
+  it('reports Stop success when another process binds the freed port immediately', async () => {
+    for (const connection of ['launched', 'reconnected'] as const) {
+      let replacementReady: Promise<void> | undefined;
+      let stopping = false;
+      const item = await fixture({ probe: async (port) => {
+        if (stopping && existsSync(join(item.project, 'server.stops'))) await replacementReady;
+        return probePort(port);
+      } });
+      const serverPath = join(item.project, 'server.mjs');
+      writeFileSync(serverPath, readFileSync(serverPath, 'utf8').replace("process.on('SIGTERM',()=>{});", "process.on('SIGTERM',()=>{writeFileSync('server.stops','stopped');process.exit(0);});"));
+      const port = item.definition.servers[0]!.port;
+      const external = connection === 'reconnected' ? await externalServer(item.project, port) : undefined;
+      let replacement: ReturnType<typeof spawn> | undefined;
+      let replacementClosed: Promise<void> | undefined;
+      try {
+        assert.equal((await item.service.run(item.project, { action: 'start', serverIds: ['web'] })).ok, true);
+        const ownedPid = Number(readFileSync(join(item.project, 'server.pid'), 'utf8'));
+        replacement = spawn(process.execPath, ['-e', `
+          const {createServer}=require('node:net');
+          const server=createServer(socket=>socket.end());
+          server.on('error',error=>{if(error.code==='EADDRINUSE')setTimeout(bind,1);else throw error;});
+          function bind(){server.listen(${port},'127.0.0.1');}
+          server.once('listening',()=>process.stdout.write('ready'));
+          bind();
+        `], { stdio: ['ignore', 'pipe', 'inherit'] });
+        replacementClosed = new Promise<void>((done) => replacement!.once('close', () => done()));
+        replacementReady = new Promise<void>((done, reject) => {
+          replacement!.once('error', reject);
+          replacement!.once('exit', () => reject(new Error('Replacement exited before cleanup')));
+          replacement!.stdout!.once('data', () => done());
+        });
+        stopping = true;
+        const stopped = await item.service.run(item.project, { action: 'stop', serverIds: ['web'] });
+        assert.equal(stopped.ok, true, JSON.stringify(stopped));
+        await replacementReady;
+        if (external) await external.closed;
+        assert.throws(() => process.kill(ownedPid, 0), { code: 'ESRCH' });
+        assert.equal((await identifyListener(port))?.pid, replacement.pid);
+        assert.equal(await probePort(port), true);
+        assert.equal(stopped.snapshot.state, 'idle');
+        assert.equal(item.service.ownsPort(item.project, port), false);
+      } finally {
+        replacement?.kill('SIGKILL');
+        await replacementClosed;
+        external?.child.kill('SIGKILL');
+        await external?.closed;
+        await item.service.dispose();
+      }
+    }
+  });
+
   it('stops a reconnected listener by PID, confirms shutdown, and leaves its process-group companion and launched sibling alone', async () => {
     const item = await fixture();
     const serverPath = join(item.project, 'server.mjs');
@@ -106,12 +190,11 @@ describe('saved setup shell lifetime', () => {
       const stopped = await item.service.run(item.project, { action: 'stop', serverIds: ids });
       assert.equal(stopped.ok, true, JSON.stringify(stopped));
       assert.equal(await probePort(item.definition.servers[0]!.port), false);
+      assert.equal(item.service.ownsPort(item.project, item.definition.servers[0]!.port), false);
       await external.closed;
       assert.equal(external.child.signalCode, 'SIGKILL');
       assert.equal(process.kill(companion, 0), true);
       assert.equal(await probePort(item.definition.servers[1]!.port), true);
-      assert.equal(item.service.ownsPort(item.project, item.definition.servers[0]!.port), false);
-      assert.deepEqual(item.service.serverIdsForPorts(item.project, [item.definition.servers[0]!.port]), []);
       const relaunched = await item.service.run(item.project, { action: 'start', serverIds: ['web'] });
       assert.equal(relaunched.ok, true, JSON.stringify(relaunched));
       assert.equal(launchCount(item.project), 2);
@@ -128,7 +211,7 @@ describe('saved setup shell lifetime', () => {
     }
   });
 
-  it('restarts a reconnected listener with the edited command through its retained pre-rename ID', async () => {
+  it('restarts a reconnected listener with the edited saved command through its retained ID', async () => {
     const item = await fixture();
     const external = await externalServer(item.project, item.definition.servers[0]!.port);
     try {
@@ -145,6 +228,7 @@ describe('saved setup shell lifetime', () => {
       const restarted = await item.service.run(item.project, { action: 'restart', serverIds: ['web'] });
       assert.equal(restarted.ok, true, JSON.stringify(restarted));
       await external.closed;
+      assert.equal(external.child.signalCode, 'SIGKILL');
       assert.equal(readFileSync(join(item.project, 'restarted.marker'), 'utf8'), 'restarted');
       assert.notEqual(Number(readFileSync(join(item.project, 'server.pid'), 'utf8')), external.child.pid);
       assert.equal(launchCount(item.project), 2);
@@ -427,6 +511,7 @@ describe('saved setup shell lifetime', () => {
   it('settles a rejected Stop probe and allows cleanup and Start to recover', async () => {
     let rejectProbe = false;
     const item = await fixture({ probe: async (port) => { if (rejectProbe) { rejectProbe = false; throw new Error('probe unavailable'); } return probePort(port); } });
+    const external = await externalServer(item.project, item.definition.servers[0]!.port);
     try {
       const started = await item.service.run(item.project, { action: 'start' });
       assert.equal(started.ok, true, JSON.stringify(started));
@@ -435,12 +520,12 @@ describe('saved setup shell lifetime', () => {
       assert.equal(stopped.ok, false);
       assert.equal(stopped.snapshot.state, 'failed');
       assert.equal(stopped.snapshot.failure?.stage, 'stop');
-      assert(stopped.snapshot.failure?.reason.includes('probe unavailable'));
+      assert.equal(stopped.snapshot.failure?.reason, t('projectSetup.failure.stopListener'));
       assert.equal((await item.service.run(item.project, { action: 'stop' })).ok, true);
       const recovered = await item.service.run(item.project, { action: 'start' });
       assert.equal(recovered.ok, true, JSON.stringify(recovered));
       assert.equal(recovered.snapshot.state, 'running');
-    } finally { await item.service.dispose(); }
+    } finally { external.child.kill('SIGKILL'); await external.closed; await item.service.dispose(); }
   });
 
   it('saves during readiness without certifying the replacement revision', async () => {
@@ -553,7 +638,8 @@ describe('saved setup shell lifetime', () => {
   it('re-reports existing listeners without another install or process launch', async () => {
     const item = await fixture();
     try {
-      assert.equal((await item.service.run(item.project, { action: 'start' })).ok, true);
+      const initial = await item.service.run(item.project, { action: 'start' });
+      assert.equal(initial.ok, true, JSON.stringify(initial));
       const installLog = readFileSync(join(item.project, 'install.log'), 'utf8');
       const reused = await item.service.run(item.project, { action: 'start' });
       assert.equal(reused.ok, true, JSON.stringify(reused));

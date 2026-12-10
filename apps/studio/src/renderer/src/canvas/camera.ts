@@ -1,16 +1,18 @@
 // The ⌘ zoom chords are main's (`main/zoomChords.ts`, over `canvas:zoom`), the only seat that hears a focused guest; a ⌘ binding here fires twice (ONL-1989).
 
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useReactFlow, useStoreApi } from '@xyflow/react';
 
-import type { PanelsState } from '@studio/events';
+import type { PanelsState, Rect } from '@studio/events';
 
 import { REGION } from '../layout.js';
 import { usePanelsStore } from '../panels/store.js';
 import { leftOverlayWidth, type LeftPanelView } from '../rail/leftPanel.js';
 import type { CanvasFlowNode } from './model.js';
 import { pageOpenCamera } from './mountFit.js';
+import { personCameraControls } from './agentCursor/personCamera.js';
 import { useCanvasStore } from './store.js';
+import type { PanelCover } from './panelCover.js';
 
 // The canvas places itself only for what a document opens with, and for a frame arriving on an empty one; `mountFit.ts` holds both rules (ONL-2486).
 const FIT_MARGIN = 48;
@@ -22,7 +24,7 @@ export const restingInsets = (rest: { view: LeftPanelView; panels: PanelsState }
   left: leftOverlayWidth(rest.view, rest.panels) + FIT_MARGIN,
   right: rest.panels.end + FIT_MARGIN,
   top: REGION.topBar + REGION.modeBand + FIT_MARGIN,
-  bottom: FIT_MARGIN,
+  bottom: REGION.canvasToolbar + FIT_MARGIN,
 });
 
 export const restingFitOptions = (rest: { view: LeftPanelView; panels: PanelsState }) => {
@@ -48,6 +50,33 @@ export interface Camera {
   zoom: number;
 }
 
+export function cameraRevealingNode(
+  camera: Camera,
+  node: Rect,
+  pane: { width: number; height: number },
+  cover: PanelCover,
+): Camera {
+  const shift = (start: number, size: number, min: number, max: number): number => {
+    if (max <= min) return 0;
+    const end = start + size;
+    if (size > max - min) {
+      if (start > min) return min - start;
+      if (end < max) return max - end;
+    } else {
+      if (start < min) return min - start;
+      if (end > max) return max - end;
+    }
+    return 0;
+  };
+  return {
+    ...camera,
+    x: camera.x + shift(camera.x + node.x * camera.zoom, node.width * camera.zoom,
+      cover.start + FIT_MARGIN, pane.width - cover.end - FIT_MARGIN),
+    y: camera.y + shift(camera.y + node.y * camera.zoom, node.height * camera.zoom,
+      REGION.topBar + REGION.modeBand + FIT_MARGIN, pane.height - REGION.canvasToolbar - FIT_MARGIN),
+  };
+}
+
 // The full cover delta preserves the frame's left-edge clearance (ONL-2563).
 export function cameraFollowingCover(camera: Camera, moved: number): Camera {
   return { ...camera, x: camera.x + moved };
@@ -57,8 +86,7 @@ export function cameraFollowingCover(camera: Camera, moved: number): Camera {
 export function useCameraFollowsLeftPanel(): void {
   const { getViewport, setViewport } = useReactFlow();
   const view = useCanvasStore((state) => state.leftPanelView);
-  const panels = usePanelsStore();
-  const cover = leftOverlayWidth(view, panels);
+  const cover = usePanelsStore((state) => leftOverlayWidth(view, state));
   const drawn = useRef(cover);
 
   useEffect(() => {
@@ -124,18 +152,16 @@ export function useCameraControls(): CameraControls {
     });
   }, [fitView, storeApi]);
 
-  return {
-    fitAll,
-    placeOnOpen,
-    fitSelection,
-    zoomIn: useCallback(() => {
-      void zoomIn({ duration: MOVE_MS });
-    }, [zoomIn]),
-    zoomOut: useCallback(() => {
-      void zoomOut({ duration: MOVE_MS });
-    }, [zoomOut]),
-    zoomActual: useCallback(() => {
-      void zoomTo(1, { duration: MOVE_MS });
-    }, [zoomTo]),
-  };
+  return useMemo(
+    () =>
+      personCameraControls({
+        fitAll,
+        placeOnOpen,
+        fitSelection,
+        zoomIn: () => void zoomIn({ duration: MOVE_MS }),
+        zoomOut: () => void zoomOut({ duration: MOVE_MS }),
+        zoomActual: () => void zoomTo(1, { duration: MOVE_MS }),
+      }),
+    [fitAll, placeOnOpen, fitSelection, zoomIn, zoomOut, zoomTo],
+  );
 }

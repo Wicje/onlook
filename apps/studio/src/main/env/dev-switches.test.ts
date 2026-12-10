@@ -23,11 +23,12 @@ test('the variables the harnesses and recording tooling set keep their names', (
     cloudTestBuild: 'STUDIO_CLOUD_TEST_BUILD',
     opencodeBin: 'STUDIO_OPENCODE_BIN',
     freebuffBin: 'STUDIO_FREEBUFF_BIN',
+    codexAcquireFixture: 'STUDIO_CODEX_ACQUIRE_PROOF',
   });
   const variables = [...Object.values(SWITCH_NAMES), ...PROOF_SWITCHES];
   expect(new Set(variables).size).toBe(variables.length);
   expect(variables.every((name) => /^(STUDIO_[A-Z0-9_]+|AGENT_HEADLESS|AGENT_CDP_PORT)$/.test(name))).toBe(true);
-  expect(Object.keys(SWITCH_NAMES)).toHaveLength(45);
+  expect(Object.keys(SWITCH_NAMES)).toHaveLength(49);
   expect(PROOF_SWITCHES).toHaveLength(10);
 });
 

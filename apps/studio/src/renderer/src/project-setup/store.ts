@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { projectSetupAskKind, type ProjectSetupSnapshot, type StudioBridge } from '@studio/events';
+import { canRedoProjectSetup, projectSetupAskKind, type ProjectSetupSnapshot, type StudioBridge } from '@studio/events';
 import { useServerStore } from '../server/store.js';
 import { runFeedback } from '../server/runFeedbackStore.js';
 import { sessionCovered, useWorkspaceStore } from '../workspace/store.js';
@@ -49,7 +49,7 @@ export async function askProjectSetup(
 ): Promise<void> {
   const state = useProjectSetupStore.getState();
   const snapshot = selectProjectSetupSnapshot(state);
-  if (snapshot === null || projectSetupAskKind(snapshot) === null || state.ask === 'sending') return;
+  if (snapshot === null || (projectSetupAskKind(snapshot) === null && !canRedoProjectSetup(snapshot)) || state.ask === 'sending') return;
   const token = generation;
   const asked = askKey(snapshot);
   useProjectSetupStore.setState({ ask: 'sending' });
@@ -67,6 +67,7 @@ export async function askProjectSetup(
 
 export function connectProjectSetup(
   bridge: Pick<StudioBridge, 'projectSetupRead' | 'onProjectSetupChanged'> = studio(),
+  portMoved?: (move: NonNullable<ProjectSetupSnapshot['portMoves']>[number]) => void,
 ): () => void {
   let closed = false;
   let unsubscribe = (): void => undefined;
@@ -82,6 +83,9 @@ export function connectProjectSetup(
       const previous = selectProjectSetupSnapshot(useProjectSetupStore.getState());
       const sameAsk = askKey(previous) === askKey(snapshot);
       useProjectSetupStore.setState({ read: { kind: 'ready', snapshot }, ...(sameAsk ? {} : { ask: 'idle' }) });
+      if (snapshot.state === 'running' && JSON.stringify(snapshot.portMoves) !== JSON.stringify(previous?.portMoves)) {
+        for (const move of snapshot.portMoves ?? []) portMoved?.(move);
+      }
       if (snapshot.saved != null && (snapshot.state === 'idle' || snapshot.state === 'failed' || snapshot.state === 'running')) {
         useServerStore.getState().clearStopPressed();
       }

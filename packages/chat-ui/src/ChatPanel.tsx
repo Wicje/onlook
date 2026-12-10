@@ -27,6 +27,8 @@ import {
   isRepairAskInPersonsWords,
   skillMentionRange,
   turnElapsed,
+  transcriptStructureOf,
+  isTerminalToolStatus,
   type ProviderNotice,
   type AgentConnection,
   type HarnessId,
@@ -53,13 +55,13 @@ import { UserMessageClamp } from './UserMessageClamp.js';
 import { useStickyUserMessage } from './useStickyUserMessage.js';
 import { useTranscriptFollow } from './useTranscriptFollow.js';
 import { ShimmerText } from './ShimmerText.js';
-import { SHIMMER_BASE, SHIMMER_CREST } from './tool-rows/ink.js';
+import { ROW_CLASS, SHIMMER_BASE, SHIMMER_CREST, ToolRowStyles } from './tool-rows/ink.js';
 import type { ResolveImage } from './ImageThumbnail.js';
 import { SubmittedAttachments, isShelfAttachment, isSkillAttachment } from './SubmittedAttachments.js';
 import { SkillToken } from './SkillToken.js';
 import { leavesNoTrace, toolLineContext, ToolCalls } from './ToolCalls.js';
 import type { ToolLineContext } from './tool-rows/classify.js';
-import { mergeThoughts } from './thoughtRuns.js';
+import { prepareTranscriptRows } from './thoughtRuns.js';
 import { placeTurnFooters } from './turnFooters.js';
 import type { CanvasNameOf } from './tool-rows/lines.js';
 import type { ToolFrameLinks } from './tool-rows/types.js';
@@ -79,7 +81,7 @@ import type { FailureContext } from './failureRow.js';
 import { FADE, ONE_LINE } from './oneLineFade.js';
 import { useOverflows } from './useOverflows.js';
 import { failedTurnFacts, failureLine, type FailedTurnFacts, type FailureLineAction, type FailureLineView, type NoticeAction } from './failureLine.js';
-import { ComposerNotice, ComposerNoticeFrame, type ComposerNoticeButton } from './ComposerNotice.js';
+import { ComposerNotice, type ComposerNoticeButton } from './ComposerNotice.js';
 import type { ChatStrings } from './strings.js';
 import { around } from './fill.js';
 import {
@@ -131,6 +133,21 @@ export interface NextTaskPictures {
   isSettled: (clip: string) => boolean;
 }
 
+function ComposerText({ value, synchronize, children }: { value: string; synchronize: (value: string) => void; children: (text: string) => ReactNode }): ReactNode {
+  useEffect(() => synchronize(value), [value, synchronize]);
+  return children(value);
+}
+
+function ComposerSlot({ value, render, synchronize, children }: {
+  value: string;
+  render: ChatPanelProps['composerValueSlot'];
+  synchronize: (value: string) => void;
+  children: (text: string) => ReactNode;
+}): ReactNode {
+  const show = (text: string): ReactNode => <ComposerText value={text} synchronize={synchronize}>{children}</ComposerText>;
+  return render ? render(show) : show(value);
+}
+
 export interface ChatPanelProps {
   state: SessionState;
   /** Additive beside the turn timer — absent when idle (ONL-2194). */
@@ -149,6 +166,7 @@ export interface ChatPanelProps {
   strings: ChatStrings;
   /** Controlled composer. The app owns the value; this renders it. */
   composerValue: string;
+  composerValueSlot?: (render: (value: string) => ReactNode) => ReactNode;
   onComposerChange: (value: string) => void;
   onComposerKeyDown?: (event: KeyboardEvent) => boolean;
   /** Without `onAction` the action sends; with one it stays pressable while the composer is disabled. */
@@ -159,6 +177,8 @@ export interface ChatPanelProps {
   composerEditVersion?: string;
   isComposerRestoring?: boolean;
   isAgentSwitching?: boolean;
+  /** False while an agent that reports readiness (ACP) has started no session: a send would be refused, not held. */
+  isAgentReady?: boolean;
   onRestoreComposer?: (prompt: RetryPrompt, isDraft: boolean) => void;
   onRecallStart?: () => void;
   recallHandleRef?: RefObject<RecallHandle | null>;
@@ -263,6 +283,8 @@ export interface ChatPanelProps {
 }
 
 const FULL_WIDTH_GHOST = { maxWidth: '100%' } as const;
+const FINISHED_ROW = { containIntrinsicSize: 'auto 100px' } as const;
+const FINISHED_REPLY = { ...FULL_WIDTH_GHOST, ...FINISHED_ROW } as const;
 const PIN_AFTER_REPLY = { position: 'relative', marginBlockStart: 'calc(var(--spacing-3) - var(--spacing-2))' } as const;
 const FOOTER_AFTER_CARD = { marginBlockStart: 'calc(var(--spacing-1) / -2)' } as const;
 
@@ -273,7 +295,7 @@ const COMPOSER_NOTICE_BAND = { width: '100%', padding: 'var(--spacing-2)', point
 
 /** The design's panel edge, matching `ChatPanelFrame`'s. */
 const HAIRLINE = 'var(--border-width) solid var(--color-border)';
-const OVER_CHAT: CSSProperties = { position: 'absolute', insetInline: 0, bottom: '100%', zIndex: 'var(--studio-layer-raised)', paddingInline: 'var(--spacing-3)', paddingBlockEnd: 'var(--spacing-3)', pointerEvents: 'none' };
+const ABOVE_COMPOSER: CSSProperties = { flexShrink: 0, paddingInline: 'var(--spacing-3)', paddingBlockEnd: 'var(--spacing-3)' };
 
 const BOUNDARY_LINE = { textAlign: 'center' } as React.CSSProperties;
 
@@ -478,6 +500,7 @@ export function ChatPanel({
   connectionRemedyBusy,
   strings,
   composerValue,
+  composerValueSlot,
   onComposerChange,
   onComposerKeyDown,
   composerNotice,
@@ -486,6 +509,7 @@ export function ChatPanel({
   composerEditVersion,
   isComposerRestoring = false,
   isAgentSwitching = false,
+  isAgentReady = true,
   onRestoreComposer,
   onRecallStart,
   recallHandleRef,
@@ -551,6 +575,18 @@ export function ChatPanel({
   composerRootRef,
   composerLayer,
 }: ChatPanelProps): ReactNode {
+  const composerInput = useRef<HTMLDivElement>(null);
+  const placeholderMaskRevision = useRef(0);
+  useEffect(() => {
+    const input = composerInput.current;
+    if (!input || !isPlaceholderShimmering) return;
+    const observer = new MutationObserver(() => {
+      const placeholder = input.querySelector<HTMLElement>(':scope > div[aria-hidden="true"]');
+      if (placeholder) placeholder.style.setProperty('--chat-placeholder-mask-angle', `${++placeholderMaskRevision.current}deg`);
+    });
+    observer.observe(input, { childList: true, characterData: true, subtree: true });
+    return () => observer.disconnect();
+  }, [isPlaceholderShimmering]);
   const walk = useRef<ComposerWalk | undefined>(undefined);
   const recallEntry = useRef<{ stepsBack: number; hadAttachments: boolean; report?: ChatPanelProps['onRecallAction'] } | undefined>(undefined);
   const finishRecall = useCallback((nextAction: PromptRecallNextAction): void => {
@@ -569,14 +605,14 @@ export function ChatPanel({
   }, [recallHandleRef, finishRecall]);
   const payloadVersion = useRef(composerEditVersion);
   const wasRestoring = useRef(isComposerRestoring);
-  useEffect(() => {
+  const synchronizeRecall = useCallback((text: string): void => {
     if (walk.current && !isComposerRestoring && !wasRestoring.current &&
-      (composerEditVersion !== payloadVersion.current || composerValue !== walk.current.entries[walk.current.index]?.text)) {
+      (composerEditVersion !== payloadVersion.current || text !== walk.current.entries[walk.current.index]?.text)) {
       finishRecall('edit');
     }
     payloadVersion.current = composerEditVersion;
     wasRestoring.current = isComposerRestoring;
-  }, [composerValue, composerEditVersion, isComposerRestoring, finishRecall]);
+  }, [composerEditVersion, isComposerRestoring, finishRecall]);
   const isConnected = connectionRemedyBusy === undefined && isComposerConnected(connection.status);
   const verdict = connectionVerdict(connection);
   const [dismissedVerdict, setDismissedVerdict] = useState<string | undefined>(undefined);
@@ -597,28 +633,28 @@ export function ChatPanel({
   const isResting = isEmpty || (welcomeSlot !== undefined && isChatUntouched(state));
   // Astryx 0.1.9's context predicate is text-only; this widened one makes an
   // attached payload a first-class send without forking the library.
-  const isResume = state.interrupted === true && !state.isStreaming && !hasComposerPayload && composerValue.trim() === '' && onResume !== undefined;
-  const canSend = !isComposerRestoring && !isAgentSwitching && isConnected && (isResume || canSubmitComposer(isConnected, composerValue, hasComposerPayload));
   /* `paused` and `baseAt` do not move with the clock, so the row's own tick stays the only timer. */
   const turn = turnElapsed(state, Date.now());
+  const isCompacting = state.turnProgress?.phase === 'compacting';
   const isQuestionOpen = state.awaitingApproval.some((call) => asksQuestion(call.permission?.questions));
-  const nextTasks = useMemo(() => placeNextTasks(state.items, state.isStreaming), [state.items, state.isStreaming]);
-  const sentTasks = useMemo(() => placeSentTasks(state.items, state.isStreaming), [state.items, state.isStreaming]);
-  const setupSteps = useMemo(() => placeSetupSteps(state.items, state.isStreaming, setupLive, setupCanvas), [state.items, state.isStreaming, setupLive, setupCanvas]);
-  const rows = useMemo(() => {
+  const structure = transcriptStructureOf(state.items);
+  const nextTasks = useMemo(() => placeNextTasks(structure, state.isStreaming), [structure, state.isStreaming]);
+  const sentTasks = useMemo(() => placeSentTasks(structure, state.isStreaming), [structure, state.isStreaming]);
+  const setupSteps = useMemo(() => placeSetupSteps(structure, state.isStreaming, setupLive, setupCanvas), [structure, state.isStreaming, setupLive, setupCanvas]);
+  const transcript = useMemo(() => {
     const lines = toolLineContext(strings, canvasNameOf);
     const drawsNothing = (item: TranscriptItem): boolean =>
       item.kind === 'tools' && !nextTasks.has(item.id) && drawnCalls(item.calls, setupSteps.setupTurnItems.has(item.id), lines).length === 0;
-    return mergeThoughts(state.items, drawsNothing, state.isStreaming);
-  }, [state.items, state.isStreaming, strings, canvasNameOf, nextTasks, setupSteps]);
-  const turnFooters = useMemo(() => placeTurnFooters(state.items, state.isStreaming), [state.items, state.isStreaming]);
+    return prepareTranscriptRows(structure, drawsNothing, state.isStreaming);
+  }, [structure, state.isStreaming, strings, canvasNameOf, nextTasks, setupSteps]);
+  const turnFooters = useMemo(() => placeTurnFooters(structure, state.isStreaming), [structure, state.isStreaming]);
   const failedTurns = useMemo(() => {
     const facts = new Map<string, FailedTurnFacts>();
-    state.items.forEach((item, index) => {
-      if (item.kind === 'error') facts.set(item.id, failedTurnFacts(state.items, index));
+    structure.forEach((item, index) => {
+      if (item.kind === 'error') facts.set(item.id, failedTurnFacts(structure, index));
     });
     return facts;
-  }, [state.items]);
+  }, [structure]);
   const isRetryLine = notice?.state === 'retrying' && notice.line !== undefined;
   const standingNotice = useMemo(() => {
     if (state.isStreaming) return undefined;
@@ -645,9 +681,10 @@ export function ChatPanel({
   });
   const sheetScope = useMemo<QuestionSheetScope>(() => ({ justAnswered: sheet.answered, justDismissed: sheet.dismissed }), [sheet.answered, sheet.dismissed]);
   const follow = useTranscriptFollow(state.items.length);
+  const { scrollerRef } = follow;
   // The last prompt stays on screen as the transcript scrolls past it — the row
   // itself, not a copy. See the hook.
-  useStickyUserMessage(follow.scrollerRef);
+  useStickyUserMessage(scrollerRef);
 
   return (
     /* A definite-height flex parent, so `ChatLayout` scrolls instead of overflowing the clip (ONL-1806). */
@@ -658,7 +695,7 @@ export function ChatPanel({
         className="chat-transcript-scroller"
         // `ChatLayout`'s root IS the scroll container while no `scrollRef` is
         // passed, so this ref is what `useTranscriptFollow` measures.
-        ref={follow.scrollerRef}
+        ref={scrollerRef}
         scrollButton={
           isEmpty ? null : (
             <ChatScrollButton
@@ -695,7 +732,14 @@ export function ChatPanel({
             /* Same rule: `none` is a reading, the row's own absence is not (ONL-2491). */
             data-notice={notice?.state ?? 'none'}
           >
-            {rows.map((item) => (
+            {transcript.rows.map((row) => {
+              const item = transcript.current(row, state.items);
+              let sentTask = sentTasks.get(item.id);
+              if (sentTask?.reply !== undefined) {
+                const reply = transcript.current(sentTask.reply, state.items);
+                if (reply.kind === 'assistant-text' && reply !== sentTask.reply) sentTask = { ...sentTask, reply };
+              }
+              return (
               <TranscriptRow
                 key={item.id}
                 item={item}
@@ -724,7 +768,7 @@ export function ChatPanel({
                 {...(fileGlyph ? { fileGlyph } : {})}
                 onLinkClick={onLinkClick}
                 nextTasks={nextTasks.get(item.id)}
-                sentTask={sentTasks.get(item.id)}
+                sentTask={sentTask}
                 nextTaskPicked={pickedTask(nextTasks.get(item.id), nextTaskPicks)}
                 {...(onNextTask ? { onNextTask } : {})}
                 {...(onNextTaskPick ? { onNextTaskPick } : {})}
@@ -739,7 +783,8 @@ export function ChatPanel({
                 {...(setupFailedLine?.promptId === item.id ? { setupEndedLine: setupFailedLine.line } : {})}
                 pinsRunningSetup={pinsRunningSetup}
               />
-            ))}
+              );
+            })}
             {sheet.call?.permission?.questions !== undefined && sheet.phase !== undefined ? (
               <QuestionSheet
                 key={sheet.call.permission.requestId}
@@ -758,7 +803,7 @@ export function ChatPanel({
             {state.isStreaming && turn != null && !(turn.paused && sheet.call !== undefined) && !isRetryLine && (
               <ChatMessage sender="assistant" data-testid="chat-turn-timer" data-role="assistant">
                 {/* Paused, its own region: the list above is `aria-busy` all turn, and a busy log announces no insertion (ONL-2491, ONL-2295). */}
-                <ChatMessageBubble variant="ghost" {...(turn.paused ? { role: 'status' } : {})}>
+                <ChatMessageBubble variant="ghost" {...(turn.paused || isCompacting ? { role: 'status' } : {})}>
                   {turn.paused ? (
                     <Text type="supporting" size="sm" color="disabled">
                       {isQuestionOpen && onSkipQuestion ? (
@@ -767,6 +812,11 @@ export function ChatPanel({
                         strings.turnWaiting
                       )}
                     </Text>
+                  ) : isCompacting ? (
+                    <HStack gap={2}>
+                      <ResponseDuration startedAt={turn.baseAt} strings={strings} />
+                      <Text data-testid="chat-turn-status" type="supporting" size="sm" color="disabled" style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{strings.turnCompacting}</Text>
+                    </HStack>
                   ) : (
                     <ResponseDuration startedAt={turn.baseAt} strings={strings} />
                   )}
@@ -872,6 +922,12 @@ export function ChatPanel({
         ) : null}
       </ChatLayout>
 
+      {isOverChatShown ? (
+        <div data-testid="chat-over-chat" style={ABOVE_COMPOSER}>
+          {composerSlots.overChat}
+        </div>
+      ) : null}
+
       {/* `flexShrink: 0` or a tall transcript compresses the composer and the send button leaves the panel (ONL-1806). */}
       <VStack
         gap={0}
@@ -888,11 +944,6 @@ export function ChatPanel({
           ...(isImageDropActive ? COMPOSER_DROP_LIT : {}),
         }}
       >
-        {isOverChatShown ? (
-          <div data-testid="chat-over-chat" style={OVER_CHAT}>
-            <div style={{ pointerEvents: 'auto' }}>{composerSlots.overChat}</div>
-          </div>
-        ) : null}
         {isConnectionBannerShown ? (
           /* A row in this band, not an overlay: an overlay hid the sent prompt and its error row (ONL-2080). */
           <VStack
@@ -919,7 +970,17 @@ export function ChatPanel({
             {typeof composerSlots.aboveComposer === 'function' ? composerSlots.aboveComposer({ isComposerHeld, isQuestionOpen }) : composerSlots.aboveComposer}
           </HStack>
         ) : null}
+        {signInNotice ? (
+          <div style={{ padding: 'var(--spacing-3)', paddingBlockEnd: 0 }} data-testid="chat-sign-in-slot" data-placement={signInPlacement}>{signInSlot}</div>
+        ) : null}
         <div data-testid="chat-composer-box" style={{ position: 'relative' }}>
+        <ComposerSlot render={composerValueSlot} value={composerValue} synchronize={synchronizeRecall}>{(composerValue) => {
+          const hasDraft = canSubmitComposer(true, composerValue, hasComposerPayload);
+          const isResume = state.interrupted === true && !state.isStreaming && !hasDraft && onResume !== undefined;
+          // The input stays editable while an ACP session starts; only sending waits for it.
+          const canSend = !isComposerRestoring && !isAgentSwitching && isConnected && isAgentReady && (isResume || hasDraft);
+          const action = state.isStreaming && !hasDraft ? 'stop' : isResume ? 'resume' : 'send';
+          return (
         <ChatComposer
           {...(composerRootRef ? { ref: composerRootRef } : {})}
           value={composerValue}
@@ -928,14 +989,13 @@ export function ChatPanel({
             onComposerChange(value);
           }}
           onSubmit={(text) => {
-            if (isComposerRestoring || isAgentSwitching) return;
+            // The composer's own Enter path, beside the keydown gate below.
+            if (isComposerRestoring || isAgentSwitching || !isAgentReady) return;
             finishRecall('send');
             return onSend(text);
           }}
           onStop={onInterrupt}
-          // Host-owned: main is the only party that knows it asked to stop, so
-          // this does not flicker around an interrupt and needs no debounce.
-          isStopShown={state.isStreaming}
+          isStopShown={action === 'stop'}
           isDisabled={!isConnected}
           placeholder={
             !isConnected
@@ -953,6 +1013,7 @@ export function ChatPanel({
           data-perf-surface="chat_panel"
           input={
             <ChatComposerInput
+              ref={composerInput}
               style={COMPOSER_EDITABLE}
               handleRef={composerHandleRef}
               onFiles={onComposerFiles}
@@ -1018,7 +1079,7 @@ export function ChatPanel({
                   shiftKey: event.shiftKey,
                   isComposing: event.nativeEvent.isComposing,
                   keyCode: event.nativeEvent.keyCode,
-                  isConnected,
+                  isConnected: isConnected && isAgentReady,
                   text: composerValue,
                   hasPayload: hasComposerPayload,
                 });
@@ -1044,18 +1105,20 @@ export function ChatPanel({
                 style={{ width: '100%', justifyContent: 'space-between' }}
               >
                 {composerSlots.actions}
+                <HStack gap={2} style={{ marginInlineStart: 'auto' }}>
+                {state.isStreaming && action === 'send' ? <Button data-testid="chat-stop" label={strings.composerStop} isIconOnly variant="secondary" size="md" icon={getIcon('stop')} onClick={onInterrupt} style={SEND_BUTTON_CIRCLE} /> : null}
                 {/* Only Resume needs saying: the play glyph alone does not tell what it continues (ONL-2744). */}
                 <Tooltip content={strings.composerResume} placement="start" isEnabled={isResume && !state.isStreaming}>
                   <Button
                     data-testid="chat-send"
-                    label={state.isStreaming ? strings.composerStop : isResume ? strings.composerResume : strings.composerSend}
+                    label={action === 'stop' ? strings.composerStop : action === 'resume' ? strings.composerResume : strings.composerSend}
                     isIconOnly
-                    variant={state.isStreaming ? 'secondary' : 'primary'}
+                    variant={action === 'stop' ? 'secondary' : 'primary'}
                     size="md"
-                    icon={<MorphGlyph id={state.isStreaming ? 'stop' : isResume ? 'resume' : 'send'} size={16}>{state.isStreaming ? getIcon('stop') : isResume ? (composerSlots.resumeIcon ?? getIcon('chevronRight')) : (composerSlots.sendIcon ?? getIcon('arrowUp'))}</MorphGlyph>}
-                    isDisabled={!state.isStreaming && !canSend}
+                    icon={<MorphGlyph id={action} size={16}>{action === 'stop' ? getIcon('stop') : action === 'resume' ? (composerSlots.resumeIcon ?? getIcon('chevronRight')) : (composerSlots.sendIcon ?? getIcon('arrowUp'))}</MorphGlyph>}
+                    isDisabled={action !== 'stop' && !canSend}
                     onClick={() => {
-                      if (state.isStreaming) {
+                      if (action === 'stop') {
                         onInterrupt();
                         return;
                       }
@@ -1069,6 +1132,7 @@ export function ChatPanel({
                     }
                   />
                 </Tooltip>
+                </HStack>
               </HStack>
               <HStack
                 vAlign="center"
@@ -1101,11 +1165,8 @@ export function ChatPanel({
           // empty slot suppresses Astryx's default without duplicating it.
           sendButton={<></>}
         />
-        {signInNotice ? (
-          <ComposerNoticeFrame>
-            <div style={{ width: '100%' }} data-testid="chat-sign-in-slot" data-placement={signInPlacement}>{signInSlot}</div>
-          </ComposerNoticeFrame>
-        ) : null}
+          );
+        }}</ComposerSlot>
         {standingNotice === undefined || signInNotice ? null : (
           <ComposerNotice
             testId="chat-error-notice"
@@ -1299,7 +1360,7 @@ const TranscriptRow = memo(function TranscriptRow({
     case 'user':
       if (item.hidden === true) return null;
       // The resume prompt is matched by its exact English text, so it never goes through the catalog or a translation (ONL-2665).
-      if (item.origin === 'studio' && item.text === 'continue') return <Text type="supporting" color="secondary" data-testid="turn-resumed">{strings.turnResumed}</Text>;
+      if (item.origin === 'studio' && item.text === 'continue') return <HStack className={ROW_CLASS} data-testid="turn-resumed"><ToolRowStyles /><ShimmerText isActive={false} weight="normal" base={SHIMMER_BASE} crest={SHIMMER_CREST}>{strings.turnResumed}</ShimmerText></HStack>;
       if (item.origin === 'suggestion' && sentTask !== undefined) {
         return chosenTask === null ? null : (
           <>
@@ -1417,7 +1478,7 @@ const TranscriptRow = memo(function TranscriptRow({
               </div>
             </UserMessageClamp>
           </ChatMessageBubble>
-          {item.delivery === undefined || item.delivery === 'steering' ? null : (
+          {item.delivery === undefined ? null : (
             <HStack
               hAlign="end"
               style={{ width: '100%', paddingBlockStart: 'var(--spacing-1)' }}
@@ -1436,7 +1497,8 @@ const TranscriptRow = memo(function TranscriptRow({
           sender="assistant"
           data-testid="chat-message"
           data-role="assistant"
-          style={FULL_WIDTH_GHOST}
+          className={item.isStreaming ? undefined : 'chat-finished-row'}
+          style={item.isStreaming ? FULL_WIDTH_GHOST : FINISHED_REPLY}
         >
           <ChatMessageBubble
             variant="ghost"
@@ -1470,7 +1532,7 @@ const TranscriptRow = memo(function TranscriptRow({
 
     case 'assistant-thinking':
       return (
-        <ChatMessage sender="assistant" data-testid="chat-message" data-role="assistant" data-kind="thinking">
+        <ChatMessage sender="assistant" data-testid="chat-message" data-role="assistant" data-kind="thinking" className={item.isStreaming ? undefined : 'chat-finished-row'} style={item.isStreaming ? undefined : FINISHED_ROW}>
           <ChatMessageBubble variant="ghost">
             <VStack gap={1}>
               <span style={{ color: SHIMMER_CREST }}>
@@ -1505,8 +1567,9 @@ const TranscriptRow = memo(function TranscriptRow({
     case 'tools': {
       const calls = drawnCalls(item.calls, inSetupTurn, toolLineContext(strings, canvasNameOf));
       if (calls.length === 0 && card === null) return null;
+      const isFinished = item.calls.every(call => isTerminalToolStatus(call.status) && (!call.permission || call.permission.stale));
       return (
-        <ChatMessage sender="assistant" data-testid="chat-message" data-role="assistant">
+        <ChatMessage sender="assistant" data-testid="chat-message" data-role="assistant" className={isFinished ? 'chat-finished-row' : undefined} style={isFinished ? FINISHED_ROW : undefined}>
           {calls.length > 0 ? (
             <ToolCalls
               calls={calls}

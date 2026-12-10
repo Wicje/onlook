@@ -4,8 +4,11 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
+import { readEnvironment, type EnvironmentReaders } from './environment.js';
+import { failureContext, resetFailureContext } from './failure-context.js';
 import { configureLogExport, log, setLogCorrelation } from '../log/index.js';
-import { batchGrant, enforceCap, pendingBatches, readBatch, removeBatch, resetOutboxForTesting, writeBatch, type OutboxEvent } from './outbox.js';
+import { pendingBatches, removeBatch, resetOutboxForTesting, writeBatch, type OutboxEvent } from './outbox.js';
+import { createTelemetryDelivery, type SendOutcome } from './delivery.js';
 import { mintGrant, readGrant } from './grant.js';
 import { uuidv7 } from './session-id.js';
 import { readFileSync } from 'node:fs';
@@ -19,6 +22,7 @@ import { markMergeCompleted, readIdentity, readMergeCompleted } from '../identit
 import { knownProject } from '../workspace/store.js';
 import { bindWebAttribution, legacyWebIdOnDisk, markAttributionQueued, parseAttribution, readWebAttribution, retainAttribution, FIRST_TOUCH_PROPERTIES } from './attribution.js';
 import { cpuFamily, underRosetta } from './hardware.js';
+import { previewFailureDiagnostics, resetPreviewDiagnostics } from './preview-diagnostics.js';
 import { isSourceBuild } from './build.js';
 import { flagOn, flagSnapshot } from '../flags/index.js';
 import { activeLocale } from '@studio/i18n';
@@ -33,6 +37,7 @@ import type {
 } from './events.js';
 import { hostPlatform } from '../env/platform.js';
 import { devSwitches } from '../env/dev-switches.js';
+import type { OpenLinkParams } from './attribution-links.js';
 
 const DEFAULT_HOST = 'https://us.i.posthog.com';
 const logger = log('telemetry');
@@ -365,11 +370,13 @@ function activateTelemetry(): void {
     if (analyticsWithdrawn()) {
       for (const path of pendingBatches()) removeBatch(path);
     }
+    pendingOpenLinks = [];
     return;
   }
 
   apiKey = resolveKey();
   if (!isEnabled()) {
+    pendingOpenLinks = [];
     logger.info('no key — analytics is a no-op; set MAIN_VITE_POSTHOG_KEY in .env to enable');
     return;
   }
@@ -388,11 +395,23 @@ function activateTelemetry(): void {
 
   superProperties = buildSuperProperties(launchId!);
 
+  legacyAttributionId = readWebAttribution()?.legacyWebId ?? legacyWebIdOnDisk();
+  const grant = consentGrant();
+  const launch = launchId!;
+  delivery = createTelemetryDelivery({
+    grant,
+    send,
+    persist: (batch) => grant === undefined ? undefined : writeBatch(launch, batch, grant),
+    refused: warnIfMergeRefused,
+    dropped: (events) => logger.warn('outbox over its cap — oldest events dropped', { events }),
+  });
+
   applyWebAttribution();
+  drainPendingOpenLinks();
 
   logger.info('on', { host });
 
-  void replayPending();
+  void delivery.send();
 
   flushTimer = setInterval(() => void flush(), FLUSH_INTERVAL_MS);
   flushTimer.unref?.();
@@ -434,6 +453,31 @@ function applyWebAttribution(): void {
   void drain.send();
 }
 
+const OPEN_LINK_LAUNCH_CAP = 16;
+let openLinkCount = 0;
+const seenOpenLinkIds = new Set<string>();
+let pendingOpenLinks: { params: OpenLinkParams; launch: 'cold' | 'warm' }[] = [];
+
+export function receiveOpenLink(params: OpenLinkParams, launch: 'cold' | 'warm'): void {
+  if (openLinkCount >= OPEN_LINK_LAUNCH_CAP) return;
+  if (prepared && !isEnabled()) return;
+  const linkId = params.link_id?.toLowerCase();
+  if (linkId !== undefined && seenOpenLinkIds.has(linkId)) return;
+  openLinkCount += 1;
+  if (linkId !== undefined) seenOpenLinkIds.add(linkId);
+  if (!isEnabled()) {
+    pendingOpenLinks.push({ params, launch });
+    return;
+  }
+  capture('app_opened_from_link', { ...params, launch });
+}
+
+function drainPendingOpenLinks(): void {
+  const links = pendingOpenLinks;
+  pendingOpenLinks = [];
+  for (const { params, launch } of links) capture('app_opened_from_link', { ...params, launch });
+}
+
 export type BootOutcome = 'reported' | 'timeout' | 'renderer-gone';
 
 // Once per launch: `ready-to-show` fires again for every window the dock reopens.
@@ -461,12 +505,15 @@ export function initTelemetry(options: { startupMs?: number; bootOutcome?: BootO
 }
 
 export function refreshTelemetryConsent(): void {
+  delivery?.cancel();
+  delivery = undefined;
   consentAbort.abort();
   consentAbort = new AbortController();
   if (flushTimer !== undefined) clearInterval(flushTimer);
   flushTimer = undefined;
   configureLogExport(undefined);
   queue = [];
+  pendingOpenLinks = [];
   // A grant resolved before the move authorizes nothing written after it (ONL-2904).
   grantForLaunch = undefined;
   for (const path of pendingBatches()) removeBatch(path);
@@ -652,12 +699,45 @@ export function perfWindowOverride(): number | undefined {
   return Number.isSafeInteger(value) && value >= 1_000 ? value : undefined;
 }
 
+let previewDiagnosticsRestorer: ((cwd: string, port: number) => void) | undefined;
+
+export function setPreviewDiagnosticsRestorer(restore: ((cwd: string, port: number) => void) | undefined): void {
+  previewDiagnosticsRestorer = restore;
+}
+
+let crashContextRecorder: ((event: string, properties: object) => void) | undefined;
+
+export function setCrashContextRecorder(record: typeof crashContextRecorder): void {
+  crashContextRecorder = record;
+}
+
+let launchEnvironmentCheck: Promise<void> | undefined;
+
+export function checkLaunchEnvironment(readers: EnvironmentReaders): Promise<void> {
+  if (!isEnabled()) return Promise.resolve();
+  if (launchEnvironmentCheck !== undefined) return launchEnvironmentCheck;
+  const signal = consentAbort.signal;
+  const enabled = (): boolean => !signal.aborted && isEnabled();
+  launchEnvironmentCheck = readEnvironment({
+    ...readers,
+    resolves: (bin, env) => enabled() && readers.resolves(bin, env),
+    run: (bin, args, env) => enabled() ? readers.run(bin, args, env, signal) : Promise.resolve({ ok: false, out: '' }),
+  }).then((context) => { if (enabled()) capture('environment_checked', context); });
+  return launchEnvironmentCheck;
+}
+
 export function capture<N extends TelemetryEventName>(
   event: N,
   properties: TelemetryProperties<N>,
+  workspacePath?: string,
 ): boolean {
+  crashContextRecorder?.(event, properties);
   if (!isEnabled()) return false;
-  enqueue(event, { ...envelope(), ...properties });
+  if (event === 'dead_end_shown' && 'state' in properties && properties.state === 'preview_failed' && workspacePath !== undefined && 'server_port' in properties && typeof properties.server_port === 'number') {
+    previewDiagnosticsRestorer?.(workspacePath, properties.server_port);
+  }
+  const preview = previewFailureDiagnostics(event, properties, workspacePath);
+  enqueue(event, { ...envelope(), ...preview, ...properties, ...failureContext(event, properties, preview, workspacePath) });
   return true;
 }
 
@@ -725,12 +805,11 @@ function warnIfMergeRefused(batch: readonly OutboxEvent[]): void {
   logger.warn('merge batch dropped — persons remain split (marker already written)');
 }
 
-type SendOutcome = 'sent' | 'refused' | 'retry';
-
 const SEND_TIMEOUT_MS = 10_000;
+let legacyAttributionId: string | undefined;
 
 function withoutLegacyWebAttribution(batch: readonly OutboxEvent[]): readonly OutboxEvent[] {
-  const webId = readWebAttribution()?.legacyWebId ?? legacyWebIdOnDisk();
+  const webId = legacyAttributionId;
   if (webId === undefined) return batch;
   return batch.flatMap((event) => {
     const properties = event.properties;
@@ -749,7 +828,6 @@ function withoutLegacyWebAttribution(batch: readonly OutboxEvent[]): readonly Ou
 }
 
 // Status code only reaches the log; the body and the URL do not.
-// The timeout is load-bearing: a connection that never answers holds `replayInFlight` for the life of the process and every later flush short-circuits on it.
 async function send(batch: readonly OutboxEvent[]): Promise<SendOutcome> {
   if (!isEnabled()) return 'refused';
   if (isSourceBuild() && batch.some((event) => !event || typeof event.event !== 'string' || event.properties?.build_kind !== 'source' || event.event.startsWith('$') || event.event === 'report_submitted')) return 'refused';
@@ -773,7 +851,7 @@ async function send(batch: readonly OutboxEvent[]): Promise<SendOutcome> {
   }
 }
 
-let replayInFlight: Promise<void> | undefined;
+let delivery: ReturnType<typeof createTelemetryDelivery> | undefined;
 let grantForLaunch: string | undefined;
 
 /** The grant every batch this launch may send carries, memoized so a later mint cannot orphan a batch already written under it (ONL-2904). */
@@ -787,49 +865,9 @@ function consentGrant(): string | undefined {
   return grantForLaunch;
 }
 
-async function runReplay(paths: readonly string[]): Promise<void> {
-  const consent = consentAbort;
-  const grant = consentGrant();
-  // Without a grant nothing on disk may be sent, so the replay leaves the outbox to a launch that has one (ONL-2904).
-  if (grant === undefined) return;
-  for (const path of paths) {
-    if (consent.signal.aborted || !isEnabled()) return;
-    // A batch written under any other grant is never sent, however the erase its withdrawal attempted went (ONL-2904).
-    if (batchGrant(path) !== grant) {
-      removeBatch(path);
-      continue;
-    }
-    const batch = readBatch(path);
-    if (batch === undefined) {
-      removeBatch(path);
-      continue;
-    }
-    const outcome = await send(batch);
-    if (outcome === 'retry') return;
-    if (outcome === 'refused') warnIfMergeRefused(batch);
-    removeBatch(path);
-  }
-}
+type QueueDrain = { persisted: boolean; send: () => Promise<SendOutcome> };
 
-async function replayPending(paths: readonly string[] = pendingBatches()): Promise<void> {
-  if (!isEnabled()) return;
-  // A loop, not an `if`: with two checks the third of three overlapping callers holds the second's promise and reports a drain that did not happen (ONL-2343).
-  while (replayInFlight !== undefined) await replayInFlight;
-  if (!isEnabled()) return;
-  replayInFlight = runReplay(paths);
-  try {
-    await replayInFlight;
-  } finally {
-    replayInFlight = undefined;
-  }
-}
-
-// `persisted` is the disk answer, available before the send it hands back runs: a caller that needs durability takes it and leaves the sending undetained (ONL-2350).
-type QueueDrain =
-  | { persisted: true; send: () => Promise<void> }
-  | { persisted: false; send: () => Promise<SendOutcome> };
-
-function drainQueue(): QueueDrain | undefined {
+function drainQueue(durable = false): QueueDrain | undefined {
   if (queue.length === 0 || distinctId === undefined || launchId === undefined) return undefined;
   const id = distinctId;
   // An event the launch held rides a person only if one was named before it drained; otherwise its id belongs to nobody, and a person there would be nobody's (ONL-2882).
@@ -840,32 +878,15 @@ function drainQueue(): QueueDrain | undefined {
     properties: held === true && stillUnnamed ? { ...event.properties, $process_person_profile: false } : event.properties,
   }));
   queue = [];
-  const grant = consentGrant();
-  // Never written down without one: a batch on disk outlives this launch, and only its own grant authorizes it later (ONL-2904).
-  const path = grant === undefined ? undefined : writeBatch(launchId, batch, grant);
-  if (path === undefined) {
-    return {
-      persisted: false,
-      send: async () => {
-        const outcome = await send(batch);
-        if (outcome === 'refused') warnIfMergeRefused(batch);
-        return outcome;
-      },
-    };
-  }
-  const { kept, dropped, droppedBatches } = enforceCap(pendingBatches());
-  if (dropped > 0) logger.warn('outbox over its cap — oldest events dropped', { events: dropped });
-  for (const evicted of droppedBatches) warnIfMergeRefused(evicted);
-  return { persisted: true, send: () => replayPending(kept) };
+  return delivery?.enqueue(batch, durable);
 }
 
-// Written to the outbox before the POST, removed only once PostHog took it or refused it for good (ONL-2349).
 export async function flush(): Promise<void> {
   if (!isEnabled()) return;
   settleAttribution();
   const drain = drainQueue();
   if (drain === undefined) {
-    await replayPending();
+    await delivery?.send();
     return;
   }
   await drain.send();
@@ -884,7 +905,7 @@ export async function captureDurable<N extends TelemetryEventName>(
   // An event the caller needs on disk now ends the wait for the provider (ONL-2882).
   settleAttribution();
   push(event, { ...envelope(), ...properties });
-  const drain = drainQueue();
+  const drain = drainQueue(true);
   if (drain === undefined) return 'disabled';
   if (drain.persisted) {
     void drain.send();
@@ -908,14 +929,18 @@ export function setTelemetryRendererWorkspace(locate: (renderer: number) => stri
 
 export function beginTelemetryQuit(): void {
   surfaceFrozen = true;
+  persistTelemetry();
 }
 
-export function recordDeadEndShown(state: DeadEndState, errorClass?: DeadEndErrorClass, projectId?: string): void {
+export function recordDeadEndShown(state: DeadEndState, errorClass?: DeadEndErrorClass, projectId?: string, context: { cover?: NonNullable<ActivationSurfaceReport['dead_end']>['cover']; server_port?: number; workspacePath?: string; harness?: import('@studio/events').HarnessId } = {}): void {
   capture('dead_end_shown', {
     state,
     ...(errorClass === undefined ? {} : { error_class: errorClass }),
     ...(projectId === undefined ? {} : { project_id: projectId }),
-  });
+    ...(context.cover === undefined ? {} : { cover: context.cover }),
+    ...(context.server_port === undefined ? {} : { server_port: context.server_port }),
+    ...(context.harness === undefined ? {} : { harness: context.harness }),
+  }, context.workspacePath);
 }
 
 function rendererProjectId(renderer: number): string | undefined {
@@ -924,7 +949,7 @@ function rendererProjectId(renderer: number): string | undefined {
 }
 
 function sameDeadEnd(left: ShownDeadEnd | undefined, right: ShownDeadEnd): boolean {
-  return left?.state === right.state && left.error_class === right.error_class && left.project_id === right.project_id;
+  return left?.state === right.state && left.error_class === right.error_class && left.project_id === right.project_id && left.cover === right.cover && left.server_port === right.server_port && left.harness === right.harness;
 }
 
 /** Sent when what the tab shows differs from what it last showed the person; bringing the tab back alone sends nothing (ONL-3260). */
@@ -934,7 +959,7 @@ function showSurface(renderer: number, report: ActivationSurfaceReport): void {
   const shown = shownDeadEnds.get(renderer);
   shownDeadEnds.set(renderer, deadEnd);
   if (deadEnd === undefined || sameDeadEnd(shown, deadEnd)) return;
-  recordDeadEndShown(deadEnd.state, deadEnd.error_class, deadEnd.project_id);
+  recordDeadEndShown(deadEnd.state, deadEnd.error_class, deadEnd.project_id, { cover: deadEnd.cover, server_port: deadEnd.server_port, workspacePath: workspaceOfRenderer(renderer), harness: deadEnd.harness });
 }
 
 export function recordActivationSurface(renderer: number, report: ActivationSurfaceReport): void {
@@ -966,7 +991,15 @@ export async function shutdownTelemetry(): Promise<void> {
     session_duration_seconds: Math.round(duration_ms / 1000),
     last_surface: lastSurface,
   });
+  persistTelemetry();
   await flush();
+}
+
+export function persistTelemetry(): void {
+  if (!isEnabled()) return;
+  settleAttribution();
+  drainQueue(true);
+  delivery?.persist();
 }
 
 export function setAppForTesting(impl: AppLike | undefined): void {
@@ -978,6 +1011,14 @@ export function peekQueueForTesting(): readonly QueuedEvent[] {
 }
 
 export function resetTelemetryForTesting(): void {
+  delivery?.cancel();
+  delivery = undefined;
+  legacyAttributionId = undefined;
+  launchEnvironmentCheck = undefined;
+  crashContextRecorder = undefined;
+  resetFailureContext();
+  previewDiagnosticsRestorer = undefined;
+  resetPreviewDiagnostics();
   consentAbort.abort();
   consentAbort = new AbortController();
   liveIdentity = undefined;
@@ -985,7 +1026,6 @@ export function resetTelemetryForTesting(): void {
   flushTimer = undefined;
   initialized = false;
   prepared = false;
-  replayInFlight = undefined;
   grantForLaunch = undefined;
   resetOutboxForTesting();
   launchId = undefined;
@@ -1012,4 +1052,7 @@ export function resetTelemetryForTesting(): void {
   surfaces.clear();
   shownDeadEnds.clear();
   workspaceOfRenderer = () => undefined;
+  pendingOpenLinks = [];
+  openLinkCount = 0;
+  seenOpenLinkIds.clear();
 }

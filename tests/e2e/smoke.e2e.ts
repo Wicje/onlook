@@ -71,19 +71,55 @@ async function alphaWindow(): Promise<Page> {
   return editorPage(alphaApp);
 }
 
-/* This build carries the shipping defaults; the case below it opens one with `STUDIO_FLAGS=sections` (ONL-2661). */
-test('the blank Canvas menu pastes, and offers no Section while the flag is off', async () => {
+test('Help menu rows accept mouse clicks with the left panel collapsed', async () => {
   const window = await editorWindow();
-  await pressEmptyCanvas(window);
-  await window.keyboard.press('Shift+S');
-  await pressEmptyCanvas(window);
-  await expect(window.getByTestId(TESTID.canvasSection)).toHaveCount(0);
-  await expect(window.getByTestId(TESTID.canvasTool).getByRole('button', { name: 'Section' })).toHaveCount(0);
-  await pressEmptyCanvas(window, 'right');
-  const menu = canvasMenu(window);
-  await expect(menu.getByRole('menuitem', { name: /^Paste/ })).toBeVisible();
-  await expect(menu.getByRole('menuitem', { name: /^Section/ })).toHaveCount(0);
-  await window.keyboard.press('Escape');
+  const band = await chromePage(editorApp);
+  await band.getByTestId('topbar-rail-left').click();
+  try {
+    await expect(window.getByTestId(TESTID.canvasHelp)).toBeVisible();
+    await window.getByTestId(TESTID.canvasHelp).click();
+    const menu = window.getByTestId(TESTID.helpMenu).filter({ visible: true });
+    const rows = menu.getByTestId(TESTID.helpMenuItem);
+    await expect(rows.first()).toBeVisible();
+    const hitTests = await rows.evaluateAll((items) => items.map((item) => {
+      const bounds = item.getBoundingClientRect();
+      return {
+        pointerEvents: getComputedStyle(item).pointerEvents,
+        takesPointer: item.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)),
+      };
+    }));
+    expect(hitTests).toEqual(hitTests.map(() => ({ pointerEvents: 'auto', takesPointer: true })));
+    await rows.filter({ hasText: 'Keyboard shortcuts' }).click();
+    await expect(window.getByTestId(TESTID.tipsDialog)).toHaveAttribute('data-view', 'hotkeys');
+    await expect(menu).not.toBeVisible();
+    await window.keyboard.press('Escape');
+    await window.getByTestId(TESTID.canvasHelp).click();
+    await rows.filter({ hasText: 'Tutorial' }).click();
+    await expect(window.getByTestId(TESTID.tourDialog)).toBeVisible();
+    await expect(menu).not.toBeVisible();
+    await window.keyboard.press('Escape');
+  } finally {
+    await band.getByTestId('topbar-rail-left').click();
+  }
+});
+
+test('the blank Canvas menu pastes, and offers no Section while the flag is off', async () => {
+  const sectionsOff = await openEditor('-sections');
+  try {
+    const window = await editorPage(sectionsOff);
+    await pressEmptyCanvas(window);
+    await window.keyboard.press('Shift+S');
+    await pressEmptyCanvas(window);
+    await expect(window.getByTestId(TESTID.canvasSection)).toHaveCount(0);
+    await expect(window.getByTestId(TESTID.canvasTool).getByRole('button', { name: 'Section' })).toHaveCount(0);
+    await pressEmptyCanvas(window, 'right');
+    const menu = canvasMenu(window);
+    await expect(menu.getByRole('menuitem', { name: /^Paste/ })).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: /^Section/ })).toHaveCount(0);
+    await window.keyboard.press('Escape');
+  } finally {
+    await closeStudio(sectionsOff);
+  }
 });
 
 test('with the flag on, a Section can be created, named, and removed without replacing the Canvas menu', async () => {

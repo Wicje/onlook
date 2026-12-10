@@ -49,6 +49,7 @@ function drive(
       },
     });
   }
+  log.since();
   return { events, unmapped: log.unmappedTypes, summaries };
 }
 
@@ -757,6 +758,10 @@ describe('a codex failure reports a codex reason (ONL-2463)', () => {
 
   it('names unavailable flex capacity as an API failure', () => {
     expect(failed({ message: 'capacity unavailable', codexErrorInfo: 'flexUnavailable' }).code).toBe('api_error');
+  });
+
+  it.each(['bioPolicy', 'inferenceHookDenied'])('keeps %s out of API and account failures', (codexErrorInfo) => {
+    expect(failed({ message: 'Request denied', codexErrorInfo })).toMatchObject({ code: 'unknown', status: null });
   });
 
   it('names every error string the pinned codex protocol declares, so a bump cannot fall into unknown unseen', () => {

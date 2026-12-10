@@ -31,8 +31,8 @@ export interface TranscriptInput
 export interface ComposerInput
   extends Pick<Props, 'composerValue' | 'onComposerChange' | 'onSend'>,
     AsWritten<
-      | 'composerHandleRef' | 'composerLayer' | 'composerSlots' | 'composerStatus' | 'isPlaceholderShimmering'
-      | 'hasComposerPayload' | 'onComposerFiles' | 'isImageDropActive' | 'isEscapeClaimed' | 'isAgentSwitching'
+      | 'composerHandleRef' | 'composerLayer' | 'composerSlots' | 'composerStatus' | 'isPlaceholderShimmering' | 'composerValueSlot'
+      | 'hasComposerPayload' | 'onComposerFiles' | 'isImageDropActive' | 'isEscapeClaimed' | 'isAgentSwitching' | 'isAgentReady'
       | 'isComposerRestoring' | 'onRecallStart' | 'recallHandleRef' | 'onRecallStateChange' | 'onRestoreComposer' | 'onRecallAction'
     > {
   attachments?: PromptAttachment[];

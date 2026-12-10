@@ -22,6 +22,18 @@ function render(items: TranscriptItem[], isStreaming = false, notificationSlot?:
   return renderToStaticMarkup(<ChatPanel state={{ ...emptyState, items, isStreaming }} connection={{ status: 'ok' }} strings={strings} composerValue="" onComposerChange={() => {}} onSend={() => {}} onInterrupt={() => {}} onRespond={() => {}} onCopy={() => {}} onRetry={() => {}} chevronIcon={() => <span />} {...(notificationSlot ? { notificationSlot } : {})} />);
 }
 
+it('keeps finished-row paint containment in a class so focus can disable it', () => {
+  const finished: TranscriptItem[] = [
+    { kind: 'assistant-text', id: 'reply', text: 'Done.', isStreaming: false },
+    { kind: 'assistant-text', id: 'other-reply', text: 'Checked.', isStreaming: false },
+  ];
+  const markup = render(finished);
+  expect(markup.match(/chat-finished-row/g)).toHaveLength(2);
+  expect(markup).toContain('contain-intrinsic-size:auto 100px');
+  expect(markup).not.toContain('content-visibility:');
+  expect(render([{ kind: 'assistant-text', id: 'live', text: 'Working', isStreaming: true }], true)).not.toContain('chat-finished-row');
+});
+
 describe('chat scroll control wiring', () => {
   /* A server render always follows the bottom, so isVisible is false here and the glyph cannot be
      observed: ChatScrollButton.test.tsx carries the streaming cases (ONL-2578). */
@@ -129,6 +141,21 @@ describe('service failure switching (ONL-2958, ONL-2612)', () => {
       chevronIcon={() => <span />} {...overrides} />);
   }
 
+  it('places sign-in above the composer without covering the input', () => {
+    const markup = renderFailure({ connection: { status: 'unauthenticated', harness: 'claude' }, signInSlot: <div>Sign in</div> });
+    expect(markup).toContain('data-testid="chat-sign-in-slot"');
+    expect(markup.indexOf('data-testid="chat-sign-in-slot"')).toBeLessThan(markup.indexOf('data-testid="chat-composer-box"'));
+    expect(markup).not.toContain('data-testid="chat-composer-scrim"');
+    expect(markup).toContain('data-testid="chat-composer"');
+  });
+
+  it('removes the sign-in notice when it is set aside', () => {
+    const markup = renderFailure({ connection: { status: 'unauthenticated', harness: 'claude' }, signInSlot: <div>Sign in</div>, isSignInSetAside: true });
+    expect(markup).not.toContain('data-testid="chat-sign-in-slot"');
+    expect(markup).toContain('data-testid="chat-composer"');
+    expect(markup).toBe(renderFailure({ connection: { status: 'unauthenticated', harness: 'claude' }, signInSlot: <div>Different notice content</div>, isSignInSetAside: true }));
+  });
+
   it('renders the alternative before Retry', () => {
     const markup = renderFailure();
     expect(markup).toContain('Use ChatGPT');
@@ -178,6 +205,11 @@ describe('service failure switching (ONL-2958, ONL-2612)', () => {
   it.each([false, true])('blocks an explicit send until switching finishes: %s', (isAgentSwitching) => {
     const markup = renderFailure({ isAgentSwitching });
     expect(tagOf(markup, 'chat-send').includes('disabled')).toBe(isAgentSwitching);
+  });
+
+  it.each([false, true])('blocks an explicit send until the agent session is ready: %s', (isAgentReady) => {
+    const markup = renderFailure({ isAgentReady });
+    expect(tagOf(markup, 'chat-send').includes('disabled')).toBe(!isAgentReady);
   });
 
   it('takes the layer over the chat away while a limit notice holds the composer (ONL-2812)', () => {
@@ -520,10 +552,16 @@ describe('a dismissed question (ONL-2901)', () => {
   });
 });
 
-describe('the layer over the chat (ONL-2812)', () => {
+describe('the notice above the composer', () => {
   const probe = <span data-testid="over-chat-probe" />;
+  const noticeStrings = {
+    ...strings,
+    toolVerbs: { run: { running: 'Run', done: 'Ran' } },
+    toolRows: {},
+    toolLines: Object.fromEntries(TOOL_LINE_IDS.map((id) => [id, { running: id, done: id }])),
+  } as ChatStrings;
   const draw = (state: Partial<ChatPanelProps['state']>): string => renderToStaticMarkup(
-    <ChatPanel state={{ ...emptyState, ...state }} connection={{ status: 'ok' }} strings={strings} composerValue="" onComposerChange={() => {}} onSend={() => {}} onInterrupt={() => {}} onRespond={() => {}} onCopy={() => {}} chevronIcon={() => <span />} composerSlots={{ overChat: probe }} />,
+    <ChatPanel state={{ ...emptyState, ...state }} connection={{ status: 'ok' }} strings={noticeStrings} composerValue="" onComposerChange={() => {}} onSend={() => {}} onInterrupt={() => {}} onRespond={() => {}} onCopy={() => {}} chevronIcon={() => <span />} composerSlots={{ overChat: probe }} />,
   );
   const asked = { toolCallId: 'q1', name: 'AskUserQuestion', kind: 'other' as const, title: 'AskUserQuestion', status: 'pending' as const, displayStatus: 'awaiting_approval' as const, startedAt: 0, permission: { requestId: 'r1', options: [], questions: [{ question: 'Which font?', header: 'Font', options: [{ label: 'Serif', description: '' }, { label: 'Sans', description: '' }] }] } };
   const offered: TranscriptItem[] = [
@@ -531,9 +569,32 @@ describe('the layer over the chat (ONL-2812)', () => {
     { kind: 'tools', id: 'g1', calls: [{ toolCallId: 's1', name: SUGGEST_NEXT_TASKS_TOOL, kind: 'other', title: 'Suggest next tasks', status: 'completed', displayStatus: 'completed', startedAt: 0, input: { tasks: ['Show the page on mobile', 'Tighten the menu'] } }] },
   ];
 
-  it('stands over an idle chat', () => {
+  it('appears above the composer in an idle or running chat', () => {
     expect(draw({})).toContain('over-chat-probe');
     expect(draw({ items: [{ kind: 'user', id: 'u1', text: 'Make it warmer' }], isStreaming: true })).toContain('over-chat-probe');
+  });
+
+  it('reserves layout space so approval actions and finished replies stay uncovered', () => {
+    const pending = { ...asked, toolCallId: 'command', name: 'Bash', title: 'Run a command', permission: { requestId: 'command-request', options: [
+      { optionId: 'allow', label: 'Approve', kind: 'allow_once' as const },
+      { optionId: 'deny', label: 'Deny', kind: 'reject_once' as const },
+    ] } };
+    for (const state of [
+      { items: [{ kind: 'tools' as const, id: 'command-row', calls: [pending] }], isStreaming: true, awaitingApproval: [pending] },
+      { items: [{ kind: 'assistant-text' as const, id: 'reply', text: 'Finished.', isStreaming: false }] },
+    ]) {
+      const markup = draw(state);
+      const notice = markup.match(/<div[^>]*data-testid="chat-over-chat"[^>]*>/)?.[0];
+      expect(notice).toBeDefined();
+      expect(notice).toContain('flex-shrink:0');
+      expect(notice).not.toContain('position:absolute');
+      expect(notice).not.toContain('bottom:100%');
+      expect(markup).toContain('over-chat-probe');
+      if (state.awaitingApproval) {
+        expect(markup).toContain('data-testid="permission-allow"');
+        expect(markup).toContain('data-testid="permission-deny"');
+      }
+    }
   });
 
   it('gives way while a question waits for an answer', () => {

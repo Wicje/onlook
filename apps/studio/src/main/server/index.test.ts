@@ -1,9 +1,19 @@
-import { mkdirSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'bun:test';
+import type { WebContents, WebContentsView } from 'electron';
 import { frameServerCover, type ProjectSetupSnapshot, type ServerBookState, type ServerEntryState } from '@studio/events';
 import { cleanupTempFixtures, makeWorkspaceRoot, restoreWorkspaceRoot } from '@studio/fixtures';
 import { createReverifyMoveAuthor } from '../canvas/authors.js';
+import { TabActivation } from '../tabs/activation.js';
+import { TabBook } from '../tabs/book.js';
+import { TabPresence } from '../tabs/presence.js';
+import type { TabPresentation } from '../tabs/presentation.js';
+import type { Tab } from '../tabs/tab.js';
+import type { TabViewPool } from '../tabs/view-pool.js';
+import type { TabWindow } from '../tabs/window.js';
+import { registerView, workspaceOf } from '../tabs/views.js';
 import {
   createServerEntry,
   recordPortMeasurement,
@@ -19,7 +29,9 @@ import {
   type StarterControl,
 } from './index.js';
 import type { ListenerIdentity } from './owner.js';
-import { noteServerStart, observeServerStop, serverWasStopped } from './user-stop.js';
+import { noteServerStart, noteServerStop, observeServerStop, serverWasStopped } from './user-stop.js';
+import { observeStartIntent } from './start-intent.js';
+import { rememberProject, resetWorkspaceCache } from '../workspace/store.js';
 
 afterAll(() => {
   restoreWorkspaceRoot();
@@ -98,6 +110,75 @@ function lastFor(addressed: Addressed[], worktree: string): ServerBookState | un
 }
 
 describe('saved setup direct controls', () => {
+  it('routes owned child exits to the hidden Project and unsubscribes on disposal', async () => {
+    for (const owner of ['starter', 'setup'] as const) {
+      const world = makeWorld(`exit-subscription-${owner}`);
+      const other = join(world.root, 'other');
+      mkdirSync(other);
+      const machine = { listeners: new Map([[49000, { pid: 30201, cwd: world.worktree }]]) };
+      let exited: ((cwd: string, port: number) => void) | undefined;
+      let unsubscribed = 0;
+      const onExit = (listener: (cwd: string, port: number) => void): (() => void) => {
+        exited = listener;
+        return () => { unsubscribed += 1; };
+      };
+      const starter: StarterControl = { onExit, portFor: () => 49000, running: () => [world.worktree], stop: async () => {}, isPresent: () => false, spawn: async () => 49000 };
+      const { host } = makeHost(world, machine, owner === 'starter' ? { starter } : { setup: {
+        onExit, read: () => ({ saved: null, verified: null, failure: null, state: 'running' }),
+        run: async () => { throw new Error('unexpected setup request'); }, ownsPort: () => true,
+        serverIdsForPorts: () => [], watchesPort: () => true,
+      } });
+      try {
+        await host.openProject(world.worktree);
+        await host.report(world.worktree, world.worktree, 49000);
+        await waitFor(() => host.snapshotFor(world.worktree).entries[0]?.status === 'running', 'owned server running');
+        await host.openProject(other);
+        machine.listeners.clear();
+        exited?.(other, 49000);
+        exited?.(world.worktree, 49001);
+        await immediately();
+        expect(host.snapshotFor(world.worktree).entries[0]?.status).toBe('running');
+        exited?.(world.worktree, 49000);
+        await waitFor(() => host.snapshotFor(world.worktree).entries[0]?.status === 'stopped', 'hidden owned child stopped');
+      } finally { host.dispose(); }
+      expect(unsubscribed).toBe(1);
+    }
+  });
+
+  it('does not attribute a different endpoint dying to an earlier Stop', async () => {
+    const world = makeWorld('independent-stop-diagnostics');
+    const folder = join(world.worktree, 'api');
+    mkdirSync(folder);
+    const machine = { listeners: new Map([[49002, { pid: 30202, cwd: folder }]]) };
+    const changes: Parameters<NonNullable<ServerHostDeps['onFrameState']>>[0][] = [];
+    const { host } = makeHost(world, machine, { onFrameState: change => { changes.push(change); } });
+    try {
+      noteServerStop(world.worktree, [world.worktree], [49001]);
+      await host.openProject(world.worktree);
+      await host.report(world.worktree, folder, 49002, { project_id: 'project', workspace_instance_id: 'instance' });
+      await waitFor(() => changes.some(change => change.state === 'live'), 'live endpoint');
+      machine.listeners.clear();
+      await waitFor(() => changes.some(change => change.state === 'unreachable'), 'dead endpoint');
+      const change = changes.find(value => value.state === 'unreachable')!;
+      expect(change).toMatchObject({ port: 49002, folder: realpathSync(folder), wasLive: true });
+      expect(serverWasStopped(world.worktree, [{ folder: change.folder, port: change.port! }])).toBe(false);
+    } finally { noteServerStart(world.worktree); host.dispose(); }
+  });
+
+  it('keeps the monitored folder and port when a never-live server becomes unreachable', async () => {
+    const world = makeWorld('failed-endpoint');
+    const folder = join(world.worktree, 'app');
+    mkdirSync(folder);
+    const changes: Parameters<NonNullable<ServerHostDeps['onFrameState']>>[0][] = [];
+    const { host } = makeHost(world, { listeners: new Map() }, { onFrameState: change => { changes.push(change); } });
+    try {
+      await host.openProject(world.worktree);
+      await host.report(world.worktree, folder, 49001, { project_id: 'project', workspace_instance_id: 'instance' });
+      await waitFor(() => changes.some(change => change.state === 'unreachable'), 'unreachable endpoint');
+      expect(changes.find(change => change.state === 'unreachable')).toMatchObject({ folder: realpathSync(folder), port: 49001, worktreePath: world.worktree, wasLive: false });
+    } finally { host.dispose(); }
+  });
+
   it('records user Stop and interrupts before signaling an agent-owned listener, then Start clears the intent', async () => {
     const world = makeWorld('stop-before-exit');
     const order: string[] = [];
@@ -207,7 +288,7 @@ describe('saved setup direct controls', () => {
       const before = emitted.length;
       await host.closeWorkspace(world.worktree);
       expect(host.snapshotFor(world.worktree).entries[0]?.status).toBe('stopped');
-      expect(emitted.length).toBe(before);
+      expect(emitted.slice(before)).toEqual([host.snapshotFor(other)]);
       await host.closeProject();
       expect(calls).toEqual([world.worktree, other]);
       expect(emitted.at(-1)).toEqual({ entries: [], pending: false });
@@ -330,7 +411,6 @@ describe('saved setup direct controls', () => {
           stop: async (cwd) => { starters.push(cwd); },
           isPresent: () => true,
           spawn: async () => 49002,
-          retire: async () => undefined,
         },
       });
       try {
@@ -951,7 +1031,7 @@ describe('reports bind to their project', () => {
 function makeStarter(
   machine: Machine,
   running: Map<string, number>,
-  options: { hold?: boolean; present?: boolean; retireFails?: boolean; onStop?: () => void } = {},
+  options: { hold?: boolean; present?: boolean; onStop?: () => void } = {},
 ): StarterControl & { calls: string[] } {
   const calls: string[] = [];
   return {
@@ -971,10 +1051,6 @@ function makeStarter(
       running.set(worktree, 4310);
       machine.listeners.set(4310, { pid: 90, cwd: worktree });
       return 4310;
-    },
-    retire: async (worktree) => {
-      calls.push(`retire ${basename(worktree)}`);
-      if (options.retireFails === true) throw new Error('EACCES: server.mjs');
     },
   };
 }
@@ -1047,7 +1123,7 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     machine.listeners.set(5173, { pid: 8, cwd: world.worktree });
     await host.report(world.worktree, world.worktree, 5173);
 
-    expect(starter.calls).toEqual(['stop main', 'retire main']);
+    expect(starter.calls).toEqual(['stop main']);
     expect(order[0]).toBe('move 4310->5173');
     expect(order).toContain('book 5173');
     const entries = serverBookEntries(world.worktree);
@@ -1110,7 +1186,7 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     machine.listeners.set(5173, { pid: 8, cwd: world.worktree });
     await host.report(world.worktree, world.worktree, 5173);
 
-    expect(starter.calls).toEqual(['stop main', 'retire main']);
+    expect(starter.calls).toEqual(['stop main']);
     expect(moves).toEqual([[4310, 5173, world.worktree]]);
     const entries = serverBookEntries(world.worktree);
     expect(entries).toHaveLength(1);
@@ -1119,7 +1195,7 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     host.dispose();
   });
 
-  it('a retirement whose move the canvas declines still completes: entry gone, server.mjs retired', async () => {
+  it('a retirement whose move the canvas declines still removes the old entry', async () => {
     const world = makeWorld('starter-retire-declined');
     const machine: Machine = {
       listeners: new Map([[4310, { pid: 90, cwd: world.worktree }]]),
@@ -1141,7 +1217,7 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     await host.report(world.worktree, world.worktree, 5173);
 
     expect(declined).toEqual([world.worktree]);
-    expect(starter.calls).toEqual(['stop main', 'retire main']);
+    expect(starter.calls).toEqual(['stop main']);
     const entries = serverBookEntries(world.worktree);
     expect(entries).toHaveLength(1);
     expect(entries[0]?.ports.map((p) => p.port)).toEqual([5173]);
@@ -1149,12 +1225,14 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     host.dispose();
   });
 
-  it('a retire that fails still seats the reported port — move authored, entry gone, no rejection', async () => {
+  it('keeps the server file when a saved setup reports it on another port', async () => {
     const world = makeWorld('starter-retire-fails');
     const machine: Machine = {
       listeners: new Map([[4310, { pid: 90, cwd: world.worktree }]]),
     };
-    const starter = makeStarter(machine, new Map([[world.worktree, 4310]]), { retireFails: true });
+    const content = 'export const ready = true;\n';
+    writeFileSync(join(world.worktree, 'server.mjs'), content);
+    const starter = makeStarter(machine, new Map([[world.worktree, 4310]]));
     const moves: [number, number][] = [];
     const { host, emitted } = makeHost(world, machine, {
       starter,
@@ -1169,7 +1247,8 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     machine.listeners.set(5173, { pid: 8, cwd: world.worktree });
     expect(await host.report(world.worktree, world.worktree, 5173)).toBeUndefined();
 
-    expect(starter.calls).toEqual(['stop main', 'retire main']);
+    expect(starter.calls).toEqual(['stop main']);
+    expect(readFileSync(join(world.worktree, 'server.mjs'), 'utf8')).toBe(content);
     expect(moves).toEqual([[4310, 5173]]);
     const entries = serverBookEntries(world.worktree);
     expect(entries).toHaveLength(1);
@@ -1178,7 +1257,7 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     host.dispose();
   });
 
-  it('a project torn down while its starter retires still completes the retirement: entry gone, server.mjs retired', async () => {
+  it('a project torn down while its starter retires still removes the old entry', async () => {
     const world = makeWorld('starter-retire-closed');
     const machine: Machine = {
       listeners: new Map([[4310, { pid: 90, cwd: world.worktree }]]),
@@ -1202,7 +1281,7 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     machine.listeners.set(5173, { pid: 8, cwd: world.worktree });
     await host.report(world.worktree, world.worktree, 5173);
 
-    expect(starter.calls).toEqual(['stop main', 'retire main']);
+    expect(starter.calls).toEqual(['stop main']);
     expect(moves).toEqual([[4310, 5173]]);
     const entries = serverBookEntries(world.worktree);
     expect(entries).toHaveLength(1);
@@ -1345,7 +1424,7 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     host.dispose();
   });
 
-  it('an agent report AFTER a Stop press still retires: move authored from the entry\'s port, entry gone, server.mjs removed', async () => {
+  it('an agent report after a Stop press still moves frames and removes the old entry', async () => {
     const world = makeWorld('starter-retire-after-stop');
     const machine: Machine = {
       listeners: new Map([[4310, { pid: 90, cwd: world.worktree }]]),
@@ -1368,7 +1447,7 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
     machine.listeners.set(5173, { pid: 8, cwd: world.worktree });
     await host.report(world.worktree, world.worktree, 5173);
 
-    expect(starter.calls).toEqual(['stop main', 'retire main']);
+    expect(starter.calls).toEqual(['stop main']);
     expect(moves).toEqual([[4310, 5173]]);
     const entries = serverBookEntries(world.worktree);
     expect(entries).toHaveLength(1);
@@ -1476,6 +1555,233 @@ describe("Studio's own starter through the report seam (ONL-2152)", () => {
 });
 
 describe('N projects measured concurrently (ONL-2204)', () => {
+  it('matches a symlinked server workspace to registered native selection without probing again on focus', async () => {
+    const world = makeWorld('symlink-selection');
+    const linkedRoot = join(world.root, 'linked');
+    symlinkSync(join(world.root, 'shop'), linkedRoot, 'dir');
+    const linkedWorktree = join(linkedRoot, 'main');
+    const canonicalWorktree = realpathSync(linkedWorktree);
+    const other = join(world.root, 'other');
+    mkdirSync(other);
+    const firstView = Object.assign(new EventEmitter(), { id: 981001, isDestroyed: () => false, send: () => undefined });
+    const otherView = Object.assign(new EventEmitter(), { id: 981002, isDestroyed: () => false, send: () => undefined });
+    registerView(firstView as unknown as WebContents, linkedWorktree);
+    registerView(otherView as unknown as WebContents, other);
+    const book = new TabBook(undefined);
+    book.enter({ id: 'first', workspacePath: linkedWorktree, isWorking: false, view: { webContents: firstView } as unknown as WebContentsView });
+    book.enter({ id: 'other', workspacePath: other, isWorking: false, view: { webContents: otherView } as unknown as WebContentsView });
+    book.select('first');
+    let focused = true;
+    let probes = 0;
+    const waits: (() => void)[] = [];
+    const machine: Machine = { listeners: new Map([[3000, { pid: 1, cwd: canonicalWorktree }]]) };
+    const { host } = makeHost(world, machine, {
+      selectedProject: () => {
+        const contents = book.activeContents();
+        return contents === undefined ? undefined : workspaceOf(contents.id);
+      },
+      probe: async (port) => { probes += 1; return machine.listeners.has(port); },
+      delay: () => new Promise<void>((resolve) => { waits.push(resolve); }),
+    });
+    const presence = new TabPresence(book, { window: { isFocused: () => focused } } as unknown as TabWindow, () => host.refreshVisibility());
+    try {
+      expect(workspaceOf(firstView.id)).toBe(canonicalWorktree);
+      expect(workspaceOf(firstView.id)).not.toBe(linkedWorktree);
+      await host.openProject(linkedWorktree);
+      await host.report(linkedWorktree, linkedWorktree, 3000);
+      await waitFor(() => host.snapshotFor(linkedWorktree).entries[0]?.status === 'running', 'symlinked server running');
+      expect(host.snapshotFor(canonicalWorktree)).toEqual(host.snapshotFor(linkedWorktree));
+      const beforeFocus = probes;
+      for (const isFocused of [false, true, false, true]) {
+        focused = isFocused;
+        presence.pushOnScreen();
+      }
+      await immediately();
+      expect(probes).toBe(beforeFocus);
+      await host.openProject(canonicalWorktree);
+      expect(probes).toBe(beforeFocus);
+
+      book.select('other');
+      presence.pushOnScreen();
+      await host.openProject(other);
+      machine.listeners.clear();
+      await immediately();
+      expect(host.snapshotFor(linkedWorktree).entries[0]?.status).toBe('running');
+      const beforeReveal = probes;
+      book.select('first');
+      presence.pushOnScreen();
+      await waitFor(() => host.snapshotFor(linkedWorktree).entries[0]?.status === 'stopped', 'canonical selection to resume the symlinked monitor');
+      expect(probes).toBeGreaterThan(beforeReveal);
+      expect(host.snapshotFor(canonicalWorktree)).toEqual(host.snapshotFor(linkedWorktree));
+    } finally {
+      host.dispose();
+      for (const release of waits) release();
+      firstView.emit('destroyed');
+      otherView.emit('destroyed');
+    }
+  });
+
+  it('keeps canonical selection authoritative across queued close and deactivation of a symlinked workspace', async () => {
+    const world = makeWorld('symlink-queued-close');
+    const linkedRoot = join(world.root, 'linked');
+    symlinkSync(join(world.root, 'shop'), linkedRoot, 'dir');
+    const linkedWorktree = join(linkedRoot, 'main');
+    const canonicalWorktree = realpathSync(linkedWorktree);
+    const other = join(world.root, 'other');
+    mkdirSync(other);
+    createServerEntry(linkedWorktree, { folder: linkedWorktree, ownership: 'users-own', port: 4000 });
+    const firstView = Object.assign(new EventEmitter(), { id: 981003, isDestroyed: () => false, send: () => undefined });
+    const otherView = Object.assign(new EventEmitter(), { id: 981004, isDestroyed: () => false, send: () => undefined });
+    registerView(firstView as unknown as WebContents, linkedWorktree);
+    registerView(otherView as unknown as WebContents, other);
+    let selectedViewId = firstView.id;
+    let releaseProbe!: (answered: boolean) => void;
+    let pendingProbe = false;
+    const stops: string[] = [];
+    const snapshot: ProjectSetupSnapshot = { saved: null, verified: null, failure: null, state: 'idle' };
+    const { host } = makeHost(world, { listeners: new Map() }, {
+      selectedProject: () => workspaceOf(selectedViewId),
+      probe: () => {
+        pendingProbe = true;
+        return new Promise<boolean>((resolve) => { releaseProbe = resolve; });
+      },
+      setup: {
+        read: () => snapshot,
+        ownsPort: () => false,
+        serverIdsForPorts: () => [],
+        run: async (cwd) => { stops.push(cwd); return { ok: true, snapshot }; },
+      },
+    });
+    try {
+      const opening = host.openProject(linkedWorktree);
+      await waitFor(() => pendingProbe, 'symlinked open to hold its canonical lane');
+      const closing = host.closeProject(canonicalWorktree);
+      const deactivating = host.deactivateProject();
+      selectedViewId = otherView.id;
+      host.refreshVisibility();
+      await host.openProject(other);
+      releaseProbe(false);
+      await Promise.all([opening, closing, deactivating]);
+      expect(stops).toEqual([]);
+      await host.closeProject();
+      expect(stops).toEqual([other]);
+
+      selectedViewId = firstView.id;
+      host.refreshVisibility();
+      await host.deactivateProject();
+      await host.closeProject(canonicalWorktree);
+      expect(stops).toEqual([other, linkedWorktree]);
+    } finally {
+      releaseProbe?.(false);
+      host.dispose();
+      firstView.emit('destroyed');
+      otherView.emit('destroyed');
+    }
+  });
+
+  it('native warm Tab selection resumes the selected server monitor without a location open', async () => {
+    const world = makeWorld('warm-selection-visibility');
+    const book = new TabBook(undefined);
+    book.finishBoot();
+    Object.assign(book, { persist: () => undefined });
+    const paths = [world.worktree, ...['second', 'third', 'fourth'].map((name) => join(world.root, name))];
+    for (const [index, workspacePath] of paths.entries()) {
+      mkdirSync(workspacePath, { recursive: true });
+      const view = { webContents: { id: index + 1, isDestroyed: () => false, send: () => undefined } } as unknown as WebContentsView;
+      book.enter({ id: String(index), workspacePath, isWorking: false, view });
+    }
+    book.select('0');
+    const machine: Machine = { listeners: new Map([[3000, { pid: 1, cwd: world.worktree }]]) };
+    const { host } = makeHost(world, machine, { selectedProject: () => book.activeWorkspacePath() });
+    const window = { window: { isFocused: () => false }, expand: () => ({ height: 0 }) } as unknown as TabWindow;
+    const presence = new TabPresence(book, window, () => host.refreshVisibility());
+    const presentation = {
+      pressed: () => undefined,
+      dropCover: () => undefined,
+      warm: (tab: Tab) => tab,
+      present: () => undefined,
+      forgetWarm: () => undefined,
+      promoteRestored: () => false,
+    } as unknown as TabPresentation;
+    const activation = new TabActivation(book, window, { noteActivity: () => undefined } as unknown as TabViewPool, presentation, presence, {
+      followSettingsRequest: () => undefined,
+      tabsChanged: () => undefined,
+    });
+
+    try {
+      await host.openProject(world.worktree);
+      await host.report(world.worktree, world.worktree, 3000);
+      await waitFor(() => host.snapshotFor(world.worktree).entries[0]?.status === 'running', 'first server running');
+      for (const [index, path] of paths.entries()) {
+        if (index === 0) continue;
+        activation.activate(String(index));
+        await host.openProject(path);
+      }
+      machine.listeners.clear();
+      await immediately();
+      expect(host.snapshotFor(world.worktree).entries[0]?.status).toBe('running');
+
+      activation.activate('0');
+      expect(book.activeWorkspacePath()).toBe(world.worktree);
+      await waitFor(() => host.snapshotFor(world.worktree).entries[0]?.status === 'stopped', 'native selection to refresh the first monitor');
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('a hidden location open and its late re-verification cannot steal monitor visibility', async () => {
+    const world = makeWorld('hidden-open-visibility');
+    const other = join(world.root, 'other');
+    mkdirSync(other);
+    createServerEntry(other, { folder: other, ownership: 'users-own', port: 4000 });
+    let selected: string | undefined = other;
+    let releaseProbe!: (answered: boolean) => void;
+    let pendingProbe = false;
+    const machine: Machine = { listeners: new Map([[3000, { pid: 1, cwd: world.worktree }]]) };
+    const { host } = makeHost(world, machine, {
+      selectedProject: () => selected,
+      probe: (port) => {
+        if (port !== 4000 || pendingProbe) return Promise.resolve(machine.listeners.has(port));
+        pendingProbe = true;
+        return new Promise<boolean>((resolve) => { releaseProbe = resolve; });
+      },
+    });
+    try {
+      const opening = host.openProject(other);
+      await waitFor(() => pendingProbe, 'hidden open re-verification to start');
+      const reopening = host.openProject(other);
+      selected = world.worktree;
+      host.refreshVisibility();
+      await host.openProject(world.worktree);
+      await host.report(world.worktree, world.worktree, 3000);
+      await waitFor(() => host.snapshotFor(world.worktree).entries[0]?.status === 'running', 'selected server running');
+      releaseProbe(false);
+      await opening;
+      await reopening;
+      machine.listeners.clear();
+      await waitFor(() => host.snapshotFor(world.worktree).entries[0]?.status === 'stopped', 'selected monitor to remain visible after hidden open');
+
+      machine.listeners.set(3000, { pid: 2, cwd: world.worktree });
+      await host.report(world.worktree, world.worktree, 3000);
+      await waitFor(() => host.snapshotFor(world.worktree).entries[0]?.status === 'running', 'selected server restarted');
+      await host.openProject(other);
+      machine.listeners.clear();
+      await waitFor(() => host.snapshotFor(world.worktree).entries[0]?.status === 'stopped', 'existing hidden book not to take visibility');
+
+      selected = undefined;
+      host.refreshVisibility();
+      machine.listeners.set(4001, { pid: 3, cwd: other });
+      await host.report(other, other, 4001);
+      await waitFor(() => host.snapshotFor(other).entries.some((entry) => entry.status === 'running'), 'hidden server running');
+      await host.openProject(other);
+      machine.listeners.clear();
+      await immediately();
+      expect(host.snapshotFor(other).entries.some((entry) => entry.status === 'running')).toBe(true);
+    } finally {
+      host.dispose();
+    }
+  });
+
   it("two registered projects are each measured on their own claim, and each one's views hear only their own", async () => {
     const world = makeWorld('n-workspaces');
     const other = join(world.root, 'blog', 'main');
@@ -1513,7 +1819,7 @@ describe('N projects measured concurrently (ONL-2204)', () => {
     host.dispose();
   });
 
-  it("a background project's server dying is measured with no report and no refocus", async () => {
+  it("a hidden project's server is measured immediately when it becomes visible", async () => {
     const world = makeWorld('background-dies');
     const other = join(world.root, 'blog', 'main');
     mkdirSync(other, { recursive: true });
@@ -1532,9 +1838,12 @@ describe('N projects measured concurrently (ONL-2204)', () => {
     await host.openProject(other);
 
     machine.listeners.delete(3000);
+    await Bun.sleep(10);
+    expect(serverBookEntries(world.worktree)[0]?.ports[0]?.measured).toBe('live');
+    await host.openProject(world.worktree);
     await waitFor(
       () => serverBookEntries(world.worktree)[0]?.ports[0]?.measured === 'dead',
-      "A's own monitor to notice on its own",
+      "A's monitor to refresh on visibility",
     );
     host.dispose();
   });
@@ -1632,7 +1941,7 @@ describe('N projects measured concurrently (ONL-2204)', () => {
     await host.closeWorkspace(world.worktree);
     await immediately();
 
-    expect(emitted.length).toBe(before);
+    expect(emitted.slice(before)).toEqual([host.snapshotFor(other)]);
     expect(lastEntry(emitted)?.folderName).toBe(basename(other));
     expect(lastEntry(emitted)?.status).toBe('running');
     expect(serverBookEntries(world.worktree)).toHaveLength(1);
@@ -1731,7 +2040,7 @@ describe('the wire is addressed per project (ONL-2266)', () => {
     return made;
   }
 
-  it("a background project's own measurement still reaches its own views", async () => {
+  it("a revealed project's measurement still reaches its own views", async () => {
     const world = makeWorld('background-measures-to-own-views');
     const other = join(world.root, 'blog', 'main');
     mkdirSync(other, { recursive: true });
@@ -1740,6 +2049,7 @@ describe('the wire is addressed per project (ONL-2266)', () => {
 
     machine.listeners.delete(3000);
 
+    await host.openProject(world.worktree);
     await waitFor(
       () => lastFor(addressed, world.worktree)?.entries[0]?.status === 'stopped',
       "A's death to reach A's own views",
@@ -1845,5 +2155,29 @@ describe('the wire is addressed per project (ONL-2266)', () => {
     expect(host.snapshotFor(world.worktree).pending).toBe(true);
     expect(lastFor(addressed, world.worktree)?.pending).toBe(true);
     host.dispose();
+  });
+});
+
+describe('Start in a Project shown in place (ONL-3462)', () => {
+  it("asks no agent to start the person's own app, and still starts Onlook's own server for a blank", async () => {
+    const world = makeWorld('in-place-start');
+    resetWorkspaceCache();
+    rememberProject({
+      workspacePath: world.worktree, workspaceName: 'main', branchName: 'main', baseBranch: 'main',
+      sourceRepoName: 'main', sourcePath: world.worktree, sourceRepoRoot: world.worktree, repoIdentity: 'fixture/in-place',
+      copiedEnvFiles: [], placement: 'in-place',
+    });
+    const intents: string[] = [];
+    observeStartIntent((worktree) => { intents.push(worktree); });
+    const { host, emitted } = makeHost(world, { listeners: new Map() }, { isBlankProject: () => false });
+    try {
+      await host.openProject(world.worktree);
+      host.press({ press: 'start' }, world.worktree);
+      expect(intents).toEqual([]);
+      expect(emitted.at(-1)?.pending ?? false).toBe(false);
+    } finally {
+      observeStartIntent(() => undefined);
+      host.dispose();
+    }
   });
 });

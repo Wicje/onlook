@@ -3,8 +3,11 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
 import { seedFlags } from '../flags/store.js';
 import { useSettingsStore } from '../settings/store.js';
+import { receivePresence, resetAgentCursor, useAgentCursorStore } from './agentCursor/store.js';
 import type {
   InlineDismissMethod,
+  OutsideAgentFollowChange,
+  OutsideAgentPresence,
   ArtifactPreviewRequest,
   ArtifactPreviewResult,
   ArtifactSummary,
@@ -59,6 +62,9 @@ import {
 } from './model.js';
 import type { PlacedImage } from './image/ingest.js';
 import type { InlineChatRecord } from './inlinePlacement.js';
+import { frameLoadAfter, type FrameLoad, type FrameLoadEvent } from './frame/frameLoad.js';
+import type { FrameLoadFailure } from './frame/loadFailure.js';
+import type { FramePatch } from './frame/navigation.js';
 import { applyEntryToMirror } from './readModel.js';
 import { canvasFlyToCenter } from './useCanvasCameraSync.js';
 import {
@@ -177,6 +183,33 @@ function entryOf(
 
 async function settled(): Promise<void> {
   for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+}
+
+function frameLoadOf(id: string): FrameLoad {
+  const load = useCanvasStore.getState().overlay[id]?.load;
+  if (load === undefined) throw new Error(`no overlay for ${id}`);
+  return load;
+}
+
+/** Through the reducer, never built by hand: a fixture that names its own phases drifts from the machine silently. */
+function loadAfter(id: string, event: FrameLoadEvent): FrameLoad {
+  return frameLoadAfter(frameLoadOf(id), event);
+}
+
+/** A new main document: the navigation advances, which is what retires the previous one's failure and mappings. */
+function startFrameLoad(id: string, patch: FramePatch = {}): void {
+  useCanvasStore.getState().patchFrame(id, { ...patch, load: loadAfter(id, { kind: 'did-start-navigation', isMainFrame: true, isInPlace: false }) });
+}
+
+function settleFrameLoad(id: string, patch: FramePatch = {}): void {
+  useCanvasStore.getState().patchFrame(id, { ...patch, load: loadAfter(id, { kind: 'did-stop-loading', crashed: false, onMountUrl: false, mainFrameLoading: false }) });
+}
+
+function failFrameLoad(id: string, patch: FramePatch = {}, failure?: FrameLoadFailure): void {
+  const event: FrameLoadEvent = failure === undefined
+    ? { kind: 'attachment-refused' }
+    : { kind: 'did-fail-load', errorCode: failure.code, isMainFrame: true, validatedURL: failure.url, errorDescription: failure.description };
+  useCanvasStore.getState().patchFrame(id, { ...patch, load: loadAfter(id, event) });
 }
 
 interface FakeWire {
@@ -740,12 +773,11 @@ describe('resync replaces the read model; the overlay survives by id', () => {
   it('keeps surviving ids’ moments, drops vanished ids’, and clears their selection and picker', async () => {
     const wire = await connect(docOf([browserNode('a'), browserNode('b', { order: 1 })], 3));
 
-    useCanvasStore.getState().patchFrame('a', {
-      health: 'live',
+    settleFrameLoad('a', {
       currentUrl: 'http://localhost:3000/a/deep-route',
       title: 'Checkout',
     });
-    useCanvasStore.getState().patchFrame('b', { health: 'live' });
+    settleFrameLoad('b');
     useCanvasStore.getState().selectFrame('b', false);
     useCanvasStore.getState().setPicking(true);
     useCanvasStore.getState().addElementSelection(evidence('picked-b'), 'b', false);
@@ -946,6 +978,42 @@ describe('user mutations become ops', () => {
     expect(selection()).toEqual(['a']);
   });
 
+  it('repeated frame facts leave the canvas state and subscribers untouched', async () => {
+    await connect(docOf([browserNode('a')], 1));
+    const state = useCanvasStore.getState();
+    const facts = state.overlay['a']!;
+    let notifications = 0;
+    const unsubscribe = useCanvasStore.subscribe(() => { notifications += 1; });
+    state.patchFrame('a', {});
+    state.patchFrame('a', { currentUrl: facts.currentUrl, title: facts.title });
+    state.patchFrame('a', { load: { ...facts.load }, canGoBack: facts.canGoBack, canGoForward: facts.canGoForward });
+    unsubscribe();
+    expect(useCanvasStore.getState()).toBe(state);
+    expect(notifications).toBe(0);
+  });
+
+  it('equivalent frame failures and targets are quiet but a new navigation still advances', async () => {
+    await connect(docOf([browserNode('a')], 1));
+    const failure = { url: 'http://localhost:3000/a', code: -105, description: 'Unavailable' };
+    useCanvasStore.getState().patchFrame('a', {
+      load: { phase: 'failed', navigation: 1, failure },
+      target: { url: 'http://localhost:3000/b', seq: 1 },
+    });
+    const state = useCanvasStore.getState();
+    state.patchFrame('a', {
+      load: { phase: 'failed', navigation: 1, failure: { ...failure } },
+      target: { url: 'http://localhost:3000/b', seq: 1 },
+    });
+    expect(useCanvasStore.getState()).toBe(state);
+    state.patchFrame('a', { load: { phase: 'failed', navigation: 2, failure } });
+    expect(useCanvasStore.getState().overlay['a']!.load.navigation).toBe(2);
+    expect(useCanvasStore.getState()).not.toBe(state);
+    useCanvasStore.getState().patchFrame('a', { load: { phase: 'failed', navigation: 2, failure: { ...failure, code: -106 } } });
+    expect(frameNodes()[0]!.data.loadFailure?.code).toBe(-106);
+    useCanvasStore.getState().patchFrame('a', { target: { url: 'http://localhost:3000/b', seq: 2 } });
+    expect(frameNodes()[0]!.data.target?.seq).toBe(2);
+  });
+
   it('the address bar commit authors a set-home-url op AND navigates through the request; in-page browsing authors nothing', async () => {
     const wire = await connect(docOf([browserNode('a')], 1));
 
@@ -1079,7 +1147,7 @@ describe('duplicate and create gestures (ONL-1994)', () => {
       id: minted,
       pageId: 'pg_main',
       kind: 'browser',
-      x: 100 + 800 + PLACEMENT_GAP,
+      x: DEFAULT_FRAME_SIZE.width + PLACEMENT_GAP,
       y: 50,
       width: 800,
       height: 600,
@@ -1110,19 +1178,15 @@ describe('duplicate and create gestures (ONL-1994)', () => {
     expect({ x: second.node.x, y: second.node.y }).toEqual({ x: slot * 2, y: 0 });
   });
 
-  it('clamps placement into the given view, so the copy of an on-screen frame lands on-screen', async () => {
+  it('places a duplicate to the right even when the viewport has no room for it', async () => {
     const wire = await connect(
       docOf([browserNode('a', { x: 900, y: 700, width: 400, height: 300 })], 1),
     );
-    const view = { x: 0, y: 0, width: 1000, height: 800 };
-
-    useCanvasStore.getState().duplicateFrame('a', view);
+    useCanvasStore.getState().duplicateFrame('a');
 
     const op = wire.sent[0]?.op;
     if (op?.type !== 'duplicate') throw new Error('expected a duplicate op');
-    expect({ x: op.node.x, y: op.node.y }).toEqual({ x: 600, y: 500 });
-    expect(op.node.x + op.node.width).toBeLessThanOrEqual(view.x + view.width);
-    expect(op.node.y + op.node.height).toBeLessThanOrEqual(view.y + view.height);
+    expect({ x: op.node.x, y: op.node.y }).toEqual({ x: 1400, y: 700 });
   });
 
   it('⌘D with no selection is a no-op, and a vanished id duplicates nothing', async () => {
@@ -1131,6 +1195,66 @@ describe('duplicate and create gestures (ONL-1994)', () => {
     expect(useCanvasStore.getState().duplicateSelectedFrame()).toBeUndefined();
     expect(useCanvasStore.getState().duplicateFrame('gone')).toBeUndefined();
     expect(wire.sent).toEqual([]);
+  });
+
+  it('repeated keyboard duplicates keep the source intact and continue right in the same row', async () => {
+    const source = browserNode('a', { x: 900, y: 700, width: 800, height: 600 });
+    const wire = await connect(docOf([source], 1));
+    useCanvasStore.getState().selectFrame('a', false);
+    for (let index = 0; index < 3; index += 1) {
+      useCanvasStore.getState().duplicateSelectedFrame();
+      const op = singleOp(wire.sent[index]);
+      if (op.type !== 'duplicate') throw new Error('expected a duplicate op');
+      expect({ x: op.node.x, y: op.node.y }).toEqual({
+        x: source.x + (index + 1) * (source.width + PLACEMENT_GAP),
+        y: source.y,
+      });
+      fakeUpdate(entryOf(index + 2, op));
+      expect(selection()).toEqual([op.node.id]);
+      expect(useCanvasStore.getState().doc?.nodes.a).toEqual(source);
+    }
+  });
+
+  it('opens a new frame past the full width of a resized source', async () => {
+    const wire = await connect(docOf([browserNode('a', { x: 900, y: 700, width: 2400 })], 1));
+    useCanvasStore.getState().openInNewFrame('a', 'http://localhost:9000/');
+    const op = singleOp(wire.sent[0]);
+    if (op.type !== 'create') throw new Error('expected a create op');
+    expect({ x: op.node.x, y: op.node.y }).toEqual({ x: 3400, y: 700 });
+  });
+
+  it('skips an offset neighbour and requests a pan only for duplicates and new-frame opens', async () => {
+    const source = browserNode('a', { x: 0, y: 100, width: 400, height: 300 });
+    const neighbour = browserNode('b', { x: 650, y: 150, width: 700, height: 300, order: 1 });
+    for (const action of ['keyboard', 'menu', 'new-frame'] as const) {
+      const wire = await connect(docOf([source, neighbour], 1));
+      useCanvasStore.getState().selectFrame('a', false);
+      const state = useCanvasStore.getState();
+      const minted = action === 'keyboard' ? state.duplicateSelectedFrame()
+        : action === 'menu' ? state.duplicateFrame('a') : state.openInNewFrame('a', 'http://localhost:9000/');
+      const op = singleOp(wire.sent[0]);
+      if (op.type !== 'duplicate' && op.type !== 'create') throw new Error('expected a new node');
+      expect({ x: op.node.x, y: op.node.y }).toEqual({ x: 1450, y: 100 });
+      expect(useCanvasStore.getState().flyTo).toMatchObject({ id: minted, panOnly: true });
+      fakeUpdate(entryOf(2, op));
+      expect(selection()).toEqual([minted!]);
+      expect(useCanvasStore.getState().doc?.nodes.a).toEqual(source);
+      expect(useCanvasStore.getState().doc?.nodes.b).toEqual(neighbour);
+      disconnect?.();
+      disconnect = null;
+    }
+  });
+
+  it('keeps an exact option-drag drop even over a neighbour and does not request a pan', async () => {
+    const wire = await connect(docOf([
+      browserNode('a', { width: 400, height: 300 }),
+      browserNode('b', { x: 650, y: 150, width: 700, height: 300 }),
+    ]));
+    useCanvasStore.getState().duplicateFrame('a', { x: 680, y: 160 });
+    const op = singleOp(wire.sent[0]);
+    if (op.type !== 'duplicate') throw new Error('expected a duplicate');
+    expect({ x: op.node.x, y: op.node.y }).toEqual({ x: 680, y: 160 });
+    expect(useCanvasStore.getState().flyTo).toBeNull();
   });
 
   it('a refused single duplicate mints nothing — never a selection of an id main never heard', async () => {
@@ -2575,10 +2699,10 @@ describe('a localhost link from chat opens its own frame', () => {
 });
 
 describe('navigation on the broadcast: the author decides', () => {
-  it('an agent- or system-authored home move retargets the live frame; the mount URL never moves', async () => {
+  it('an agent-authored home move retargets the live frame; the mount URL never moves', async () => {
     await connect(docOf([browserNode('a')], 1));
 
-    fakeUpdate(entryOf(2, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:5173/a' }, 'system'));
+    fakeUpdate(entryOf(2, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:5173/a' }, 'agent'));
     expect(homeUrlOf(useCanvasStore.getState().doc, 'a')).toBe('http://localhost:5173/a');
     expect(targets()).toEqual(['http://localhost:5173/a']);
 
@@ -2589,11 +2713,28 @@ describe('navigation on the broadcast: the author decides', () => {
     });
 
     expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:3000/a');
+    expect(frameNodes()[0]?.data.guestEpoch).toBe(0);
+  });
+
+  it('a system-authored home move re-seats the mount before a later agent navigation', async () => {
+    await connect(docOf([browserNode('a')], 1));
+
+    fakeUpdate(entryOf(2, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:5173/a' }, 'system'));
+    expect(homeUrlOf(useCanvasStore.getState().doc, 'a')).toBe('http://localhost:5173/a');
+    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:5173/a');
+    expect(frameNodes()[0]?.data.currentUrl).toBe('http://localhost:5173/a');
+    expect(frameNodes()[0]?.data.guestEpoch).toBe(1);
+    expect(targets()).toEqual([undefined]);
+
+    fakeUpdate(entryOf(3, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:5174/' }, 'agent'));
+    expect(frameNodes()[0]?.data.target).toEqual({ url: 'http://localhost:5174/', seq: 1 });
+    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:5173/a');
+    expect(frameNodes()[0]?.data.guestEpoch).toBe(1);
   });
 
   it('the USER echo does not re-navigate — the committing renderer already did', async () => {
     await connect(docOf([browserNode('a')], 1));
-    useCanvasStore.getState().patchFrame('a', { health: 'live' });
+    settleFrameLoad('a');
 
     useCanvasStore.getState().commitAddress('a', 'http://localhost:5173/');
     expect(frameNodes()[0]?.data.target?.seq).toBe(1);
@@ -2612,10 +2753,9 @@ describe('navigation on the broadcast: the author decides', () => {
         browserNode('a', { content: { homeUrl: initialUrl } }),
         browserNode('b'),
       ], 1));
-      useCanvasStore.getState().patchFrame('a', {
-        health: initialUrl === 'about:blank' ? 'live' : 'unreachable',
-      });
-      useCanvasStore.getState().patchFrame('b', { health: 'live' });
+      if (initialUrl === 'about:blank') settleFrameLoad('a');
+      else failFrameLoad('a');
+      settleFrameLoad('b');
       useCanvasStore.getState().retargetFrame('http://localhost:3000/other', 'b');
       const otherFrame = frameNodes()[1];
       const otherOverlay = useCanvasStore.getState().overlay.b;
@@ -2650,9 +2790,8 @@ describe('navigation on the broadcast: the author decides', () => {
       const wire = await connect(docOf([
         browserNode('a', { content: { homeUrl: initialUrl } }),
       ], 1));
-      useCanvasStore.getState().patchFrame('a', {
-        health: initialUrl === 'about:blank' ? 'live' : 'unreachable',
-      });
+      if (initialUrl === 'about:blank') settleFrameLoad('a');
+      else failFrameLoad('a');
 
       useCanvasStore.getState().commitAddress('a', destination);
       wire.emitRejected({ docId: DOC_ID, reason: 'op declined' });
@@ -2672,7 +2811,7 @@ describe('navigation on the broadcast: the author decides', () => {
     await connect(docOf([browserNode('a', { content: { homeUrl: destination } })], 1));
 
     for (const revision of [2, 3]) {
-      useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+      failFrameLoad('a');
       useCanvasStore.getState().commitAddress('a', destination);
       expect(frameNodes()[0]?.data.guestEpoch).toBe(revision - 2);
 
@@ -2683,12 +2822,12 @@ describe('navigation on the broadcast: the author decides', () => {
       expect(frameNodes()[0]?.data.homeUrl).toBe(destination);
       expect(frameNodes()[0]?.data.target).toBeUndefined();
 
-      useCanvasStore.getState().patchFrame('a', { health: 'live', title: 'Recovered' });
+      settleFrameLoad('a', { title: 'Recovered' });
       expect(frameNodes()[0]?.data.guestEpoch).toBe(revision - 1);
     }
   });
 
-  it('a home move landing on a COVERED frame re-seats the mount — the revival comes up at the new origin', async () => {
+  it('system home moves re-seat the mount both while covered and after revival', async () => {
     await connect(docOf([browserNode('a', { content: { homeUrl: 'http://localhost:4401/' } })], 1));
     useCanvasStore.getState().applyServerBook([serverEntry(4401, { everLive: true })]);
     expect(covers()).toEqual(['dead']);
@@ -2710,11 +2849,14 @@ describe('navigation on the broadcast: the author decides', () => {
     expect(covers()).toEqual([undefined]);
     expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:4402/');
 
+    const guestEpoch = frameNodes()[0]?.data.guestEpoch ?? 0;
     fakeUpdate(
       entryOf(3, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:4402/about' }, 'system'),
     );
-    expect(frameNodes()[0]?.data.target?.url).toBe('http://localhost:4402/about');
-    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:4402/');
+    expect(frameNodes()[0]?.data.target).toBeUndefined();
+    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:4402/about');
+    expect(frameNodes()[0]?.data.currentUrl).toBe('http://localhost:4402/about');
+    expect(frameNodes()[0]?.data.guestEpoch).toBe(guestEpoch + 1);
   });
 
   it('an agent-authored create composes through the normal read-model path — the mount is the navigation', async () => {
@@ -2730,7 +2872,7 @@ describe('navigation on the broadcast: the author decides', () => {
 });
 
 describe('the undo/redo dispatch seam (ONL-2042)', () => {
-  it('an undone set-home-url comes back SYSTEM-authored and re-navigates the live frame (two-sided)', async () => {
+  it('an undone set-home-url comes back SYSTEM-authored and re-seats the live frame (two-sided)', async () => {
     const wire = await connect(docOf([browserNode('a')], 2));
 
     dispatchCanvasUndo();
@@ -2743,8 +2885,10 @@ describe('the undo/redo dispatch seam (ONL-2042)', () => {
     expect(homeUrlOf(useCanvasStore.getState().doc, 'a')).toBe(
       'http://localhost:5173/prior',
     );
-    expect(targets()).toEqual(['http://localhost:5173/prior']);
-    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:3000/a');
+    expect(targets()).toEqual([undefined]);
+    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:5173/prior');
+    expect(frameNodes()[0]?.data.currentUrl).toBe('http://localhost:5173/prior');
+    expect(frameNodes()[0]?.data.guestEpoch).toBe(1);
   });
 });
 
@@ -2766,7 +2910,7 @@ describe('following the measured port (momentary — the durable follow is main�
 
   it('refreshes a frame the server came up UNDER, not just one on the wrong port', async () => {
     await connect(docOf([browserNode('a')], 1));
-    useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+    failFrameLoad('a');
 
     useCanvasStore.getState().followServerPort(3000);
 
@@ -2776,7 +2920,7 @@ describe('following the measured port (momentary — the durable follow is main�
 
   it('leaves a frame that is LIVE on that port alone', async () => {
     await connect(docOf([browserNode('a')], 1));
-    useCanvasStore.getState().patchFrame('a', { health: 'live' });
+    settleFrameLoad('a');
     useCanvasStore.getState().followServerPort(3000);
     expect(targets()).toEqual([undefined]);
   });
@@ -2795,9 +2939,9 @@ describe('following the measured port (momentary — the durable follow is main�
         3,
       ),
     );
-    useCanvasStore.getState().patchFrame('desktop', { health: 'unreachable' });
-    useCanvasStore.getState().patchFrame('mobile', { health: 'unreachable' });
-    useCanvasStore.getState().patchFrame('elsewhere', { health: 'unreachable' });
+    failFrameLoad('desktop');
+    failFrameLoad('mobile');
+    failFrameLoad('elsewhere');
 
     useCanvasStore.getState().followServerPort(3000);
 
@@ -2808,6 +2952,94 @@ describe('following the measured port (momentary — the durable follow is main�
     ]);
   });
 
+  // Whether a server coming back should retarget a CRASHED renderer is undecided; this pins today's answer (ONL-3407).
+  it('refreshes a frame that failed and one whose renderer is gone, and neither a loading nor a settled one', async () => {
+    await connect(docOf([browserNode('a')], 1));
+    for (const phase of ['failed', 'gone'] as const) {
+      useCanvasStore.getState().patchFrame('a', { load: { phase, navigation: frameLoadOf('a').navigation } });
+      const before = frameNodes()[0]?.data.target?.seq ?? 0;
+      useCanvasStore.getState().followServerPort(3000);
+      expect(frameNodes()[0]?.data.target?.seq).toBe(before + 1);
+    }
+    for (const phase of ['starting', 'loading', 'ready'] as const) {
+      useCanvasStore.getState().patchFrame('a', { load: { phase, navigation: frameLoadOf('a').navigation } });
+      const before = frameNodes()[0]?.data.target?.seq;
+      useCanvasStore.getState().followServerPort(3000);
+      expect(frameNodes()[0]?.data.target?.seq).toBe(before);
+    }
+  });
+
+});
+
+describe('one load value owns what a Frame is doing (ONL-3407)', () => {
+  const FAILURE: FrameLoadFailure = { url: 'http://localhost:3000/a', code: -102, description: 'ERR_CONNECTION_REFUSED' };
+
+  it('seeds a freshly composed Frame at starting, which reads as loading', async () => {
+    await connect(docOf([browserNode('a')], 1));
+    expect(frameLoadOf('a')).toEqual({ phase: 'starting', navigation: 0 });
+    expect(frameNodes()[0]?.data.health).toBe('loading');
+    expect(frameNodes()[0]?.data.loadFailure).toBeUndefined();
+  });
+
+  it('projects each phase onto its health, and the failure only onto a failed one', async () => {
+    await connect(docOf([browserNode('a')], 1));
+    const seen: (string | undefined)[] = [];
+    for (const phase of ['starting', 'loading', 'ready', 'failed', 'gone'] as const) {
+      useCanvasStore.getState().patchFrame('a', { load: phase === 'failed' ? { phase, navigation: 0, failure: FAILURE } : { phase, navigation: 0 } });
+      seen.push(frameNodes()[0]?.data.health);
+      expect(frameNodes()[0]?.data.loadFailure).toEqual(phase === 'failed' ? FAILURE : undefined);
+    }
+    expect(seen).toEqual(['loading', 'loading', 'live', 'unreachable', 'unreachable']);
+  });
+
+  // The derived failure is compared in `isFrameDataUnchanged`; left out, a second failure would keep the first one's node.
+  it('repaints a Frame whose second failure names another page', async () => {
+    await connect(docOf([browserNode('a')], 1));
+    failFrameLoad('a', {}, FAILURE);
+    const before = frameNodes()[0];
+    const second: FrameLoadFailure = { ...FAILURE, url: 'http://localhost:3000/second' };
+    failFrameLoad('a', {}, second);
+    expect(frameNodes()[0]).not.toBe(before);
+    expect(frameNodes()[0]?.data.loadFailure).toEqual(second);
+  });
+
+  it('drops a Frame’s element mappings only when its navigation advanced', async () => {
+    await connect(docOf([browserNode('a')], 1));
+    const remap = (): void => {
+      useCanvasStore.getState().addElementSelection(evidence('picked'), 'a', false);
+      useCanvasStore.getState().setElementMapping('picked', null);
+    };
+    remap();
+    // A superseded stop and a second failure both leave the navigation alone, so the mappings still hold.
+    settleFrameLoad('a');
+    failFrameLoad('a', {}, FAILURE);
+    failFrameLoad('a', {}, { ...FAILURE, code: -105 });
+    expect('picked' in useCanvasStore.getState().elementMappings).toBe(true);
+
+    startFrameLoad('a');
+    expect('picked' in useCanvasStore.getState().elementMappings).toBe(false);
+  });
+
+  it('stales an open bubble’s selections for a failed and a gone load, never for a settled one', async () => {
+    for (const phase of ['failed', 'gone', 'ready'] as const) {
+      await connect(docOf([browserNode('a')], 1));
+      useCanvasStore.getState().addElementSelection(evidence('picked'), 'a', false);
+      useCanvasStore.getState().setInlineChat({ anchorId: 'picked', draft: 'Tighten this', expanded: true, entry: 'orb', placement: 'above', send: 'idle', refusal: null });
+      useCanvasStore.getState().patchFrame('a', { load: { phase, navigation: 0 } });
+      expect(useCanvasStore.getState().elementSelections[0]?.stale).toBe(phase !== 'ready');
+    }
+  });
+
+  it('carries the load across a rehome with its navigation advanced and its failure dropped', async () => {
+    await connect(docOf([browserNode('a')], 1));
+    failFrameLoad('a', {}, FAILURE);
+    const before = frameLoadOf('a').navigation;
+
+    expect(useCanvasStore.getState().rehomeDeadFrame('a', 'http://localhost:3000/a')).toBe(true);
+
+    expect(frameLoadOf('a')).toEqual({ phase: 'failed', navigation: before + 1 });
+    expect(frameNodes()[0]?.data.loadFailure).toBeUndefined();
+  });
 });
 
 function serverEntry(
@@ -2897,7 +3129,7 @@ describe('the composed frame↔server join', () => {
     expect(covers()).toEqual([undefined]);
     expect(frameNodes()[0]?.data.guestEpoch).toBe(1);
 
-    useCanvasStore.getState().patchFrame('a', { health: 'live' });
+    settleFrameLoad('a');
     useCanvasStore
       .getState()
       .applyServerBook([serverEntry(3000, { measured: 'live', everLive: true, status: 'running' })]);
@@ -2926,11 +3158,11 @@ describe('the composed frame↔server join', () => {
     expect(frameNodes()[0]?.data.guestEpoch).toBe(2);
     expect(covers()).toEqual([undefined]);
 
-    useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+    failFrameLoad('a');
     expect(useCanvasStore.getState().rehomeDeadFrame('a', destination)).toBe(true);
     expect(frameNodes()[0]?.data.guestEpoch).toBe(3);
     expect(useCanvasStore.getState().overlay.a?.guestEpoch).toBe(3);
-    useCanvasStore.getState().patchFrame('a', { health: 'live' });
+    settleFrameLoad('a');
     expect(frameNodes()[0]?.data.guestEpoch).toBe(3);
   });
 
@@ -3034,7 +3266,7 @@ describe('element selection admission', () => {
     await connect(docOf([browserNode('a')], 1));
     useCanvasStore.getState().addElementSelection(evidence('picked'), 'a', false);
     useCanvasStore.getState().setElementMapping('picked', null);
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
+    startFrameLoad('a');
     expect('picked' in useCanvasStore.getState().elementMappings).toBe(false);
     expect(useCanvasStore.getState().elementSelections[0]?.evidence.id).toBe('picked');
   });
@@ -3138,6 +3370,7 @@ describe('selection validity is three-tier (ONL-1994)', () => {
     fakeUpdate(
       entryOf(2, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:3001/a' }, 'system'),
     );
+    expect(useCanvasStore.getState().portFollowRefresh.a).toBeUndefined();
     useCanvasStore.getState().patchFrame('a', { currentUrl: 'http://localhost:3001/a' });
     expect(useCanvasStore.getState().elementSelections.map((s) => s.evidence.id)).toEqual([
       'picked',
@@ -3161,6 +3394,7 @@ describe('selection validity is three-tier (ONL-1994)', () => {
     fakeUpdate(
       entryOf(2, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:3001/a' }, 'system'),
     );
+    expect(useCanvasStore.getState().elementSelections[0]?.evidence.frameUrl).toBe('http://localhost:3001/a');
     useCanvasStore.getState().patchFrame('a', { currentUrl: 'http://localhost:3001/a' });
 
     expect(useCanvasStore.getState().elementSelections[0]?.evidence.frameUrl).toBe(
@@ -3173,6 +3407,26 @@ describe('selection validity is three-tier (ONL-1994)', () => {
         'http://localhost:3001/a',
       ).map((s) => s.evidence.id),
     ).toEqual(['picked']);
+  });
+
+  it('refreshes selected evidence once after a trusted system port follow recovered through a revision gap', async () => {
+    const wire = await connect(docOf([browserNode('a')], 1));
+    useCanvasStore.getState().addElementSelection(evidence('picked'), 'a', false);
+    useCanvasStore.getState().applyServerBook([serverEntry(3001, { measured: 'live', everLive: true, status: 'running' })]);
+    wire.answerSnapshotsWith(docOf([browserNode('a', { content: { homeUrl: 'http://localhost:3001/a' } })], 4));
+
+    fakeUpdate(entryOf(4, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:3001/a' }, 'system'));
+    await settled();
+
+    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:3001/a');
+    expect(targets()).toEqual([undefined]);
+    expect(useCanvasStore.getState().elementSelections[0]?.evidence.frameUrl).toBe('http://localhost:3001/a');
+    expect(seedableSelectionsForFrame(useCanvasStore.getState().elementSelections, 'a', 'http://localhost:3001/a')
+      .map(selection => selection.evidence.id)).toEqual(['picked']);
+    expect(useCanvasStore.getState().portFollowRefresh).toEqual({});
+
+    useCanvasStore.getState().patchFrame('a', { currentUrl: 'https://example.test/unrelated' });
+    expect(useCanvasStore.getState().elementSelections).toEqual([]);
   });
 
   it('a system move onto a DIFFERENT book entry’s port is no carve-out — two entries is a hop, not a follow', async () => {
@@ -3452,6 +3706,30 @@ describe('hiddenRails (ONL-2236)', () => {
     expect(useCanvasStore.getState().hiddenRails).toEqual({ left: false, right: true });
   });
 
+  it('setting a rail flips it only when it is not already where it was asked to be (ONL-3492)', () => {
+    useCanvasStore.setState({ mode: 'design', hiddenRails: { left: false, right: true } });
+    useCanvasStore.getState().setRail('left', true);
+    useCanvasStore.getState().setRail('right', true);
+    expect(useCanvasStore.getState().hiddenRails).toEqual({ left: true, right: true });
+    useCanvasStore.getState().setRail('left', true);
+    expect(useCanvasStore.getState().hiddenRails).toEqual({ left: true, right: true });
+    useCanvasStore.getState().setRail('right', false);
+    expect(useCanvasStore.getState().hiddenRails).toEqual({ left: true, right: false });
+  });
+
+  it('setting a rail in Preview holds in Design too, so the order outlives the mode (ONL-3492)', () => {
+    useCanvasStore.setState({ mode: 'design', hiddenRails: { left: false, right: false } });
+    useCanvasStore.getState().setMode('interact');
+    useCanvasStore.getState().toggleRail('right');
+    useCanvasStore.getState().setRail('right', true);
+    useCanvasStore.getState().setRail('left', true);
+    const preview = useCanvasStore.getState();
+    expect([isRailHidden(preview, 'left'), isRailHidden(preview, 'right')]).toEqual([true, true]);
+    useCanvasStore.getState().setMode('design');
+    const design = useCanvasStore.getState();
+    expect([isRailHidden(design, 'left'), isRailHidden(design, 'right')]).toEqual([true, true]);
+  });
+
   it('hiding both rails by hand is a panel statement, never the chord', () => {
     useCanvasStore.getState().toggleRail('left');
     useCanvasStore.getState().toggleRail('right');
@@ -3632,11 +3910,39 @@ describe('what the canvas tells main about its frames', () => {
     expect(wire.sentFrames.at(-1)?.frames.find((frame) => frame.id === 'art')?.webContentsId).toBeUndefined();
   });
 
+  it('a push carries one of the three health values for every phase, and names a failure only when the load holds one', async () => {
+    const wire = await connect(docOf([browserNode('a')]));
+    const pushed = (): { health: string; loadFailed?: true } | undefined =>
+      wire.sentFrames.at(-1)?.frames.find((frame) => frame.id === 'a');
+    const failure: FrameLoadFailure = { url: 'http://localhost:3000/a', code: -102, description: 'ERR_CONNECTION_REFUSED' };
+    const seen: (string | undefined)[] = [];
+    for (const phase of ['starting', 'loading', 'ready', 'failed', 'gone'] as const) {
+      useCanvasStore.getState().patchFrame('a', { load: phase === 'failed' ? { phase, navigation: 0, failure } : { phase, navigation: 0 } });
+      jest.advanceTimersByTime(FRAME_FACTS_PUSH_MS);
+      seen.push(pushed()?.health);
+      expect(pushed()?.loadFailed).toBe(phase === 'failed' ? true : undefined);
+    }
+    expect(seen).toEqual(['loading', 'loading', 'live', 'unreachable', 'unreachable']);
+
+    // An attachment refusal reaches `failed` with nothing to name, and names no failed load either.
+    useCanvasStore.getState().patchFrame('a', { load: { phase: 'failed', navigation: 1 } });
+    jest.advanceTimersByTime(FRAME_FACTS_PUSH_MS);
+    expect(pushed()?.health).toBe('unreachable');
+    expect(pushed()?.loadFailed).toBeUndefined();
+  });
+
+  it('an artifact reports the health its attached guest synthesises, having no overlay to read', async () => {
+    const wire = await connect(docOf([{ id: 'art', kind: 'artifact', content: { artifactId: 'artifact-a', title: 'Launch card' }, x: 0, y: 0, width: 1200, height: 630 } as CanvasNode]));
+    jest.advanceTimersByTime(FRAME_FACTS_PUSH_MS);
+    expect(wire.sentFrames.at(-1)?.frames.find((frame) => frame.id === 'art')?.health).toBe('loading');
+    noteGuestAttached('art', 23);
+    jest.advanceTimersByTime(FRAME_FACTS_PUSH_MS);
+    expect(wire.sentFrames.at(-1)?.frames.find((frame) => frame.id === 'art')?.health).toBe('live');
+  });
+
   it('a push names a webContents id only for an attached guest', async () => {
     const wire = await connect(docOf([browserNode('a'), browserNode('b')]));
-    useCanvasStore
-      .getState()
-      .patchFrame('a', { currentUrl: 'http://localhost:5173/about', health: 'live', title: 'About' });
+    settleFrameLoad('a', { currentUrl: 'http://localhost:5173/about', title: 'About' });
     noteGuestAttached('a', 7);
     jest.advanceTimersByTime(FRAME_FACTS_PUSH_MS);
 
@@ -4376,11 +4682,38 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     useCanvasStore.getState().setElementAnchorRect('picked', { x: 0, y: 0, width: 10, height: 10 });
   };
 
+  it.each(['failed', 'gone'] as const)('an equivalent %s patch still stales a fresh selection without recomposing Frames', async (phase) => {
+    await picked();
+    if (phase === 'failed') failFrameLoad('a');
+    else useCanvasStore.getState().noteFrameLoad('a', { kind: 'render-process-gone' });
+    expect(useCanvasStore.getState().elementSelections[0]?.stale).toBe(false);
+    open('picked');
+    const before = useCanvasStore.getState();
+    const load = { ...before.overlay['a']!.load };
+    let notifications = 0;
+    const unsubscribe = useCanvasStore.subscribe(() => { notifications += 1; });
+    before.patchFrame('a', { load });
+    const after = useCanvasStore.getState();
+    expect(after).not.toBe(before);
+    expect(after.elementSelections[0]?.stale).toBe(true);
+    expect(after.inlineChat).toBe(before.inlineChat);
+    expect(after.inlineChat?.draft).toBe('Tighten this');
+    expect(after.overlay).toBe(before.overlay);
+    expect(after.nodes).toBe(before.nodes);
+    expect(after.elementAnchorRects).toBe(before.elementAnchorRects);
+    expect(after.elementMappings).toBe(before.elementMappings);
+    expect(notifications).toBe(1);
+    after.patchFrame('a', { load: { ...load } });
+    expect(useCanvasStore.getState()).toBe(after);
+    expect(notifications).toBe(1);
+    unsubscribe();
+  });
+
   it('keeps it whole, so the sentence the user was typing comes back with the page', async () => {
     await picked();
     open('picked');
 
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
+    startFrameLoad('a');
     expect(useCanvasStore.getState().inlineChat).toEqual({
       anchorId: 'picked',
       draft: 'Tighten this',
@@ -4401,10 +4734,10 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     const home = 'http://localhost:3000/a';
 
     // The shape `useFrameWebview` pushes: start, navigate, dom-ready, then stop as its own patch before the sync.
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
+    startFrameLoad('a');
     useCanvasStore.getState().patchFrame('a', { currentUrl: home, title: 'App' });
     useCanvasStore.getState().patchFrame('a', { currentUrl: home, title: 'App' });
-    useCanvasStore.getState().patchFrame('a', { health: 'live' });
+    settleFrameLoad('a');
     useCanvasStore.getState().patchFrame('a', { currentUrl: home, title: 'App' });
 
     expect(useCanvasStore.getState().inlineChat?.draft).toBe('Tighten this');
@@ -4414,8 +4747,8 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     await picked();
     open('picked');
 
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
-    useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+    startFrameLoad('a');
+    failFrameLoad('a');
     expect(useCanvasStore.getState().inlineChat?.draft).toBe('Tighten this');
     expect(useCanvasStore.getState().elementSelections).toEqual([
       { evidence: evidence('picked'), frameNodeId: 'a', stale: true },
@@ -4426,11 +4759,11 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     await picked();
     open('picked');
 
-    useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+    failFrameLoad('a');
     expect(useCanvasStore.getState().elementSelections[0]?.stale).toBe(true);
 
     // The page returns byte-identical, which is what a dev server coming back looks like.
-    useCanvasStore.getState().patchFrame('a', { health: 'live' });
+    settleFrameLoad('a');
     useCanvasStore.getState().refreshElementSelection(evidence('picked'));
     expect(useCanvasStore.getState().elementSelections[0]?.stale).toBe(false);
     expect(useCanvasStore.getState().inlineChat?.draft).toBe('Tighten this');
@@ -4440,7 +4773,7 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     await picked();
     open('picked');
 
-    useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+    failFrameLoad('a');
     expect(useCanvasStore.getState().elementAnchorRects.picked).toEqual({
       x: 0,
       y: 0,
@@ -4452,7 +4785,7 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
   it('leaves an unreachable frame’s elements alone when no bubble is open to carry them', async () => {
     await picked();
 
-    useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+    failFrameLoad('a');
     expect(useCanvasStore.getState().elementSelections).toEqual([
       { evidence: evidence('picked'), frameNodeId: 'a', stale: false },
     ]);
@@ -4472,7 +4805,7 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     useCanvasStore.getState().addElementSelection(evidence('picked'), 'a', false);
     open('picked');
 
-    useCanvasStore.getState().patchFrame('b', { health: 'unreachable' });
+    failFrameLoad('b');
     expect(useCanvasStore.getState().inlineChat?.anchorId).toBe('picked');
   });
 
@@ -4480,7 +4813,7 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     await picked();
     open('picked');
 
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
+    startFrameLoad('a');
     expect(useCanvasStore.getState().elementAnchorRects.picked).toEqual({
       x: 0,
       y: 0,
@@ -4522,7 +4855,7 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     open('picked');
     useCanvasStore.getState().setMode('interact');
 
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
+    startFrameLoad('a');
     useCanvasStore.getState().setMode('design');
     expect(useCanvasStore.getState().inlineChat?.draft).toBe('Tighten this');
   });
@@ -4531,14 +4864,14 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     await picked();
     open('picked', { send: 'sending' });
 
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
+    startFrameLoad('a');
     expect(useCanvasStore.getState().inlineChat?.send).toBe('sending');
   });
 
   it('lets a fresh pick re-point the surviving surface, draft kept', async () => {
     await picked();
     open('picked');
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
+    startFrameLoad('a');
 
     useCanvasStore.getState().addElementSelection(evidence('second'), 'a', false);
     expect(useCanvasStore.getState().inlineChat?.anchorId).toBe('second');
@@ -4550,7 +4883,7 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     useCanvasStore.getState().addElementSelection(evidence('picked'), 'a', false);
     open('picked');
 
-    useCanvasStore.getState().patchFrame('b', { health: 'loading' });
+    startFrameLoad('b');
     expect(useCanvasStore.getState().inlineChat?.anchorId).toBe('picked');
   });
 
@@ -4559,7 +4892,7 @@ describe('a reload under the bubble (ONL-2455, ONL-2518)', () => {
     useCanvasStore.getState().addElementSelection(evidence('picked'), 'a', false);
     open('picked');
 
-    useCanvasStore.getState().patchFrame('a', { health: 'live' });
+    settleFrameLoad('a');
     expect(useCanvasStore.getState().inlineChat?.anchorId).toBe('picked');
   });
 });
@@ -4602,11 +4935,11 @@ describe('every way a bubble closes is counted once, with its reason; a frame’
     await openOver('Tighten this');
     const home = 'http://localhost:3000/a';
 
-    useCanvasStore.getState().patchFrame('a', { health: 'loading' });
+    startFrameLoad('a');
     useCanvasStore.getState().patchFrame('a', { currentUrl: home, title: 'App' });
-    useCanvasStore.getState().patchFrame('a', { health: 'live', currentUrl: home });
+    settleFrameLoad('a', { currentUrl: home });
     useCanvasStore.getState().patchFrame('a', { currentUrl: 'http://localhost:5173/' });
-    useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+    failFrameLoad('a');
 
     expect(dismissals()).toEqual([]);
     expect(useCanvasStore.getState().inlineChat?.draft).toBe('Tighten this');
@@ -6299,6 +6632,36 @@ describe('one page at a time reaches the canvas (ONL-2488)', () => {
     ]);
   });
 
+  it("a page the person picks ends following an outside agent; a page following picks does not", async () => {
+    await connect(
+      pagedDoc([
+        textNode('a1', { pageId: 'pg_a', order: 0 }),
+        textNode('b1', { pageId: 'pg_b', order: 1 }),
+      ]),
+    );
+    const sent: OutsideAgentFollowChange[] = [];
+    Object.defineProperty(globalThis, 'window', {
+      value: { studio: { telemetryEvent: () => undefined, outsideAgentFollow: (change: OutsideAgentFollowChange) => sent.push(change) } },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const followedOn: OutsideAgentPresence = { agent: 'codex', move: 1, target: { nodeId: 'b1' }, parked: false, say: null, working: false, fit: 0 };
+      receivePresence({ docId: DOC_ID, presence: followedOn, following: true, intent: useAgentCursorStore.getState().intent });
+      useCanvasStore.getState().setCurrentPage('pg_b', 'follow');
+      expect(useAgentCursorStore.getState().following).toBe(true);
+      for (const method of ['click', 'history'] as const) {
+        receivePresence({ docId: DOC_ID, presence: followedOn, following: true, intent: useAgentCursorStore.getState().intent });
+        useCanvasStore.getState().setCurrentPage(pageOf() === 'pg_a' ? 'pg_b' : 'pg_a', method);
+        expect(useAgentCursorStore.getState().following).toBe(false);
+      }
+      expect(sent).toEqual([{ docId: DOC_ID, intent: 1, following: false, why: 'page' }, { docId: DOC_ID, intent: 2, following: false, why: 'page' }]);
+    } finally {
+      resetAgentCursor();
+      Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
   it('drops the selection, which on return would be a surprise rather than a memory', async () => {
     await connect(
       pagedDoc([
@@ -7286,7 +7649,7 @@ describe('what the panel reports about its pages (ONL-2488)', () => {
     const SECOND = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
     const BARE = 'cccccccc-3333-4333-8333-cccccccccccc';
     const GONE = 'dddddddd-4444-4444-8444-dddddddddddd';
-    const PICTURE = 'data:image/png;base64,last-render';
+    const PICTURE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQ9az9DwADLQHb2guCxQAAAABJRU5ErkJggg==';
     const PAGE_PATH = 'pages/index.html';
     const UPDATED_AT = '2026-10-27T09:00:00.000Z';
     const ALL = [FIRST, SECOND, BARE, GONE];
@@ -7331,6 +7694,8 @@ describe('what the panel reports about its pages (ONL-2488)', () => {
       const stop = artifactPreviewDemand.watch(request, () => undefined);
       await new Promise((resolve) => setTimeout(resolve, 0));
       stop();
+      expect(artifactPreviewDemand.peek(request).outcome).toBe('ready');
+      expect(artifactPreviewDemand.poster(request)).toStartWith('blob:');
     }
 
     beforeEach(() => {
@@ -7478,7 +7843,7 @@ describe('a refusal the renderer knew without asking (ONL-2488)', () => {
 describe('a port move landing on a frame whose server died (ONL-2568)', () => {
   it('re-seats the mount, because an error page is not a page to keep', async () => {
     await connect(docOf([browserNode('a', { content: { homeUrl: 'http://localhost:3000/' } })], 1));
-    useCanvasStore.getState().patchFrame('a', { health: 'unreachable' });
+    failFrameLoad('a');
 
     fakeUpdate(entryOf(2, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:4000/' }, 'system'));
 
@@ -7487,23 +7852,52 @@ describe('a port move landing on a frame whose server died (ONL-2568)', () => {
     expect(targets()).toEqual([undefined]);
   });
 
-  it('still navigates a frame whose page is live, which has something to lose', async () => {
+  it('re-seats a live frame immediately after the system accepts its new port', async () => {
     await connect(docOf([browserNode('a', { content: { homeUrl: 'http://localhost:3000/' } })], 1));
-    useCanvasStore.getState().patchFrame('a', { health: 'live' });
+    settleFrameLoad('a');
 
     fakeUpdate(entryOf(2, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:4000/' }, 'system'));
 
-    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:3000/');
-    expect(targets()).toEqual(['http://localhost:4000/']);
+    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:4000/');
+    expect(frameNodes()[0]?.data.currentUrl).toBe('http://localhost:4000/');
+    expect(frameNodes()[0]?.data.guestEpoch).toBe(1);
+    expect(targets()).toEqual([undefined]);
   });
 });
 
 describe('a moved address that arrives through a resync (ONL-2568)', () => {
+  it('re-seats a live guest after a same-origin system undo arrives through a gap', async () => {
+    const wire = await connect(docOf([browserNode('a', { content: { homeUrl: 'http://localhost:3000/about' } })], 1));
+    settleFrameLoad('a', { currentUrl: 'http://localhost:3000/about' });
+    wire.answerSnapshotsWith(docOf([browserNode('a', { content: { homeUrl: 'http://localhost:3000/' } })], 4));
+    fakeUpdate(entryOf(4, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:3000/' }, 'system'));
+    await settled();
+    expect(frameNodes()[0]?.data.currentUrl).toBe('http://localhost:3000/');
+    expect(frameNodes()[0]?.data.guestEpoch).toBe(1);
+    expect(targets()).toEqual([undefined]);
+  });
+
+  for (const superseding of ['second-frame', 'general-resync', 'unrelated-update'] as const) {
+    it(`keeps every trusted system move when its resync overlaps ${superseding}`, async () => {
+      const frames = (port: number) => ['a', 'b'].map((id) => browserNode(id, { content: { homeUrl: `http://localhost:${port}/${id}` } }));
+      const wire = await connect(docOf(frames(3000), 1));
+      for (const id of ['a', 'b']) settleFrameLoad(id);
+      wire.answerSnapshotsWith(docOf(frames(4000), 5));
+      fakeUpdate(entryOf(3, { type: 'set-home-url', id: 'a', homeUrl: 'http://localhost:4000/a' }, 'system'));
+      if (superseding === 'second-frame') fakeUpdate(entryOf(4, { type: 'set-home-url', id: 'b', homeUrl: 'http://localhost:4000/b' }, 'system'));
+      else if (superseding === 'unrelated-update') fakeUpdate(entryOf(4, { type: 'rename', id: 'b', name: 'Details' }, 'user'));
+      else await resyncCanvas();
+      await settled();
+      expect(useCanvasStore.getState().overlay.a?.guestEpoch).toBe(1);
+      if (superseding === 'second-frame') expect(useCanvasStore.getState().overlay.b?.guestEpoch).toBe(1);
+    });
+  }
+
   for (const currentUrl of ['https://accounts.example.test/authorize', 'http://localhost:3001/settings']) {
     it(`keeps live navigation to ${currentUrl} when the stored home did not move`, async () => {
       const doc = docOf([browserNode('a', { content: { homeUrl: 'http://localhost:3000/' } })], 1);
       await connect(doc);
-      useCanvasStore.getState().patchFrame('a', { currentUrl, health: 'live' });
+      settleFrameLoad('a', { currentUrl });
 
       await resyncCanvas();
 
@@ -7512,13 +7906,11 @@ describe('a moved address that arrives through a resync (ONL-2568)', () => {
     });
   }
 
-  it('re-aims the mounted guest at the new origin', async () => {
+  it('re-seats the mount at the trusted system origin recovered through a gap', async () => {
     const wire = await connect(
       docOf([browserNode('a', { content: { homeUrl: 'http://localhost:3000/' } })], 1),
     );
-    useCanvasStore
-      .getState()
-      .patchFrame('a', { currentUrl: 'http://localhost:3000/', health: 'unreachable' });
+    failFrameLoad('a', { currentUrl: 'http://localhost:3000/' });
 
     // The move lands past the mirror's next revision, so the entry is dropped and the snapshot carries it.
     wire.answerSnapshotsWith(
@@ -7528,7 +7920,10 @@ describe('a moved address that arrives through a resync (ONL-2568)', () => {
     await settled();
 
     expect(homeUrlOf(useCanvasStore.getState().doc, 'a')).toBe('http://localhost:4000/');
-    expect(targets()).toEqual(['http://localhost:4000/']);
+    expect(frameNodes()[0]?.data.homeUrl).toBe('http://localhost:4000/');
+    expect(frameNodes()[0]?.data.currentUrl).toBe('http://localhost:4000/');
+    expect(frameNodes()[0]?.data.guestEpoch).toBe(1);
+    expect(targets()).toEqual([undefined]);
   });
 
   it('leaves a frame the designer took deeper into the same origin where it stands', async () => {

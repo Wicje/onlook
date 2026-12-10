@@ -3,6 +3,9 @@ import { existsSync } from 'node:fs';
 import { getSessionInfo } from '@anthropic-ai/claude-agent-sdk';
 import type { HarnessId } from '@studio/events';
 import { canonicalPath } from '../lib/canonical-path.js';
+import { wslProject } from '../env/wsl.js';
+import { wslClaudeSessionExists } from './wsl.js';
+import { pinClaudeConfigDirForHost } from '../claude/config-dir.js';
 import { defineDomain } from '../state/store.js';
 import type { SessionHarness } from './backend.js';
 import { harnessFor, harnessStoredAs } from './harness.js';
@@ -88,6 +91,28 @@ export function rememberSession(cwd: string, sdkSessionId: string, model?: strin
   }));
 }
 
+/** Unvalidated; `session/resume` refuses an unknown id and the session starts fresh. */
+export function storedAcpSession(cwd: string): string | undefined {
+  const stored = domain.read().byWorkspace[harnessKey(cwd, 'acp')];
+  if (!stored || stored.harness !== 'acp') return undefined;
+  return stored.sdkSessionId;
+}
+
+export function rememberAcpSession(cwd: string, sessionId: string, model?: string): void {
+  if (removedProjects.has(canonicalPath(cwd))) return;
+  domain.update((state) => ({
+    byWorkspace: {
+      ...state.byWorkspace,
+      [harnessKey(cwd, 'acp')]: {
+        sdkSessionId: sessionId,
+        harness: 'acp',
+        ...(model === undefined ? {} : { model }),
+        updatedAt: new Date().toISOString(),
+      },
+    },
+  }));
+}
+
 export function rememberAppServerThread(cwd: string, threadId: string, model?: string): void {
   if (removedProjects.has(canonicalPath(cwd))) return;
   domain.update((state) => ({
@@ -129,8 +154,7 @@ export function sessionUpdatedAt(cwd: string, harness: SessionHarness): string |
 
 export function forgetProjectSessions(cwd: string): void {
   removedProjects.add(canonicalPath(cwd));
-  forgetSession(cwd, 'claude');
-  forgetSession(cwd, 'appserver');
+  for (const harness of ['claude', 'appserver', 'acp', 'pty'] as const) forgetSession(cwd, harness);
 }
 
 export function storedClaudeSession(cwd: string): string | undefined {
@@ -148,6 +172,11 @@ export async function planSession(
   const sdkSessionId = storedClaudeSession(cwd);
   if (sdkSessionId === undefined) return fresh;
   if (!existsSync(cwd)) return fresh;
+
+  // `getSessionInfo` reads the configuration directory from `process.env`, which the login-shell capture can still move.
+  pinClaudeConfigDirForHost();
+
+  if (wslProject(cwd) !== undefined) return await wslClaudeSessionExists(cwd, sdkSessionId) ? { kind: 'resume', sessionId: sdkSessionId } : fresh;
 
   try {
     const info = await getSessionInfo(sdkSessionId, { dir: cwd });

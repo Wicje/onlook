@@ -27,8 +27,9 @@ import type {
   MachineFailureCause,
   PermissionMode,
   PermissionOutcome,
-  ProjectImportEntryPoint,
+  ProjectImportTelemetryEntryPoint,
   ProjectImportRefusalReason,
+  ProjectPlacement,
   ProcessGone,
   PromptOrigin,
   QuestionEndOutcome,
@@ -42,11 +43,15 @@ import type {
   FoundUsOption,
   OnboardingImportChoice,
   OnboardingScreen,
+  OutsideAgentClientKind,
   RendererTelemetryEventMap,
   RendererTelemetryEventName,
 } from '@studio/events';
+import type { GpuProperties } from './gpu.js';
 import type { Locale } from '@studio/i18n/locale';
-import type { GitStateReason } from './git-state.js';
+import type { GitStateReader, GitStateReason } from './git-state.js';
+import type { PreviewDiagnostics } from './preview-diagnostics.js';
+import type { AgentSetupErrorClass } from './setup-failure.js';
 
 /** An enum, not the message: the message is a shell command, which names a directory. */
 export type SetupErrorClass =
@@ -108,12 +113,75 @@ export type DeadEndErrorClass = ActivationErrorClass;
 
 export type CpuFamily = 'apple-m1' | 'apple-m2' | 'apple-m3' | 'apple-m4' | 'apple-other' | 'intel' | 'other';
 
-export type FrameCaptureFailure = 'none' | 'project-closed' | 'off-page' | 'missing-page' | 'timeout' | 'page-changed' | 'viewport-changed' | 'incomplete-image' | 'view-busy' | 'view-late' | 'compositor-error' | 'capture-error' | 'internal-error';
+export type FrameCaptureFailure = 'none' | 'project-closed' | 'off-page' | 'missing-page' | 'timeout' | 'page-changed' | 'viewport-changed' | 'incomplete-image' | 'view-busy' | 'view-late' | 'compositor-error' | 'capture-error' | 'internal-error' | 'fresh-cancelled' | 'fresh-busy' | 'not-drawing';
+
+export type FrameNotDrawing = 'none' | 'minimized' | 'background-tab' | 'off-screen';
+
+export type BlankCreationEntryPoint = BlankEntryPoint | 'outside-agent';
+
+export type { OutsideAgentClientKind } from '@studio/events';
+
+export type OutsideAgentClientApp = 'vscode' | 'zed';
+
+export type OutsideAgentTool =
+  | 'get_onlook_guide'
+  | 'open_folder'
+  | 'list_projects'
+  | 'open_project'
+  | 'create_project'
+  | 'list_tabs'
+  | 'close_tabs'
+  | 'list_project_files'
+  | 'read_project_file'
+  | 'write_project_file'
+  | 'edit_project_file'
+  | 'delete_project_file'
+  | 'resize_frame'
+  | 'emote'
+  | 'set_frame_url'
+  | 'list_frames'
+  | 'list_pages'
+  | 'create_page'
+  | 'rename_page'
+  | 'reorder_page'
+  | 'delete_page'
+  | 'move_nodes_to_page'
+  | 'create_frame'
+  | 'create_section'
+  | 'move_frame'
+  | 'move_frames'
+  | 'duplicate_frames'
+  | 'rename_frame'
+  | 'reorder_frame'
+  | 'create_text'
+  | 'set_text'
+  | 'create_image'
+  | 'remove_frame'
+  | 'remove_frames'
+  | 'evaluate_in_frame'
+  | 'read_frame'
+  | 'capture_frame'
+  | 'undo_canvas'
+  | 'redo_canvas'
+  | 'point_at'
+  | 'park_cursor'
+  | 'show_frame'
+  | 'get_view';
 
 export interface WorkspaceTelemetryProperties {
   project_id: string;
   workspace_instance_id: string;
 }
+
+export type CommitReadFailure = 'command-failed' | 'timed-out' | 'not-a-repository' | 'missing-ref';
+
+export type HeadJudgement = {
+  base_kind: 'remote' | 'local-main';
+} & (
+  | { head_check: 'match'; head_matches: true }
+  | { head_check: 'mismatch'; head_matches: false }
+  | { head_check: 'read-failed'; head_matches: null; base_read_failure: CommitReadFailure | null; head_read_failure: CommitReadFailure | null }
+);
 
 export interface TelemetrySuperProperties {
   build_kind: 'official' | 'source';
@@ -166,24 +234,38 @@ type Forwarded<N extends RendererTelemetryEventName> = RendererTelemetryEventMap
     : RendererTelemetryEventMap[N];
 
 export interface TelemetryEventMap {
+  environment_checked: import('./environment.js').EnvironmentDiagnostics;
   machine_check_failed: { check_id: import('@studio/events').MachineCheckId };
   machine_install_tools: { outcome: import('@studio/events').MachineInstallResult; elapsed_ms: number };
   machine_help_opened: { help: import('@studio/events').MachineHelpId; opened: boolean };
   web_attribution_candidate: WebAttributionProperties & { $process_person_profile: false };
   web_attribution_linked: WebAttributionProperties & { $process_person_profile: true };
+  app_opened_from_link: {
+    utm_source?: string;
+    utm_medium?: string;
+    utm_campaign?: string;
+    utm_content?: string;
+    utm_term?: string;
+    stage?: string;
+    link_id?: string;
+    launch: 'cold' | 'warm';
+  };
   github_connect_finished: {
     outcome: 'connected' | 'waiting' | 'no_connection';
     next_action: 'clone' | 'folder' | 'retry' | 'dismiss' | 'waiting';
     entry_point: import('@studio/events').GithubEntryPoint;
   };
   github_clone: {
-    outcome: 'started' | 'done' | import('@studio/events').GithubCloneFailure;
+    /** `superseded` is a clone no retry and no cancel accounts for: nobody was left to answer it (ONL-3389). */
+    outcome: 'started' | 'done' | 'superseded' | import('@studio/events').GithubCloneFailure;
+    /** Who was left: a different account signed in, nobody did, or GitHub import was switched off. Only `superseded` carries it. */
+    reason?: 'account' | 'signed_out' | 'disabled';
     entry_point: import('@studio/events').GithubEntryPoint;
   };
   workspace_creation_flow: {
     source: 'folder' | 'scratch' | 'github';
-    step: 'started' | 'created' | 'preview';
-    outcome: 'started' | 'success' | 'failure';
+    step: 'started' | 'created' | 'preview' | 'abandoned';
+    outcome: 'started' | 'success' | 'failure' | 'abandoned';
     project_id?: string;
   };
   account_action: {
@@ -219,6 +301,8 @@ export interface TelemetryEventMap {
     origin: import('@studio/events').GitOriginKind | null;
     head: import('@studio/events').GitHead | null;
     access: import('@studio/events').GitRepoAccess | null;
+    reader: GitStateReader | null;
+    read_failure: import('@studio/events').GithubReadFailure['status'] | null;
     partial: boolean | null;
     fetch_succeeded: boolean | null;
     ahead: number | null;
@@ -272,6 +356,11 @@ export interface TelemetryEventMap {
     // Its own property, not folded into `startup_ms`, which measures from process start (ONL-2950).
     flag_wait_ms?: number;
   };
+  app_boot_completed: {
+    boot_outcome: 'reported' | 'timeout' | 'renderer-gone';
+    window_shown_ms: number;
+    ui_ready_ms: number;
+  };
 
   app_closed: {
     duration_ms: number;
@@ -283,6 +372,12 @@ export interface TelemetryEventMap {
     previous_launch_id: string;
     app_version: string | null;
     reporter_app_version: string;
+    process_type?: 'main';
+    exit_code?: number | null;
+    reason?: 'unclean_exit';
+    last_event?: string;
+    last_screen?: string;
+    during_workspace_creation?: boolean;
   };
 
   /** `project_id` is `workspaceTelemetryId()`'s hash; the path does not ship. `oldest_text_node_days` is absent when the op log reads back empty, where zero would read as "every label is new" (ONL-2486). */
@@ -290,6 +385,7 @@ export interface TelemetryEventMap {
     project_id: string;
     dev_server_source: 'entered' | 'remembered';
     source: WorkspaceOrigin;
+    placement?: ProjectPlacement;
     text_node_count: number;
     image_node_count: number;
     artifact_node_count: number;
@@ -308,23 +404,23 @@ export interface TelemetryEventMap {
   project_creation_started: {
     creation_id: string;
     source: 'blank';
-    entry_point: BlankEntryPoint;
+    entry_point: BlankCreationEntryPoint;
   };
 
   /** Creation completed, not universal server readiness: blanks have measured running, imports have copied and registered. `project_id` hashes the minted identity; paths and names do not ship. Blank attempts carry `creation_id` and `duration_ms` (ONL-2861). */
   project_created: {
     project_id: string;
     source: WorkspaceOrigin;
-    entry_point: 'onboarding' | 'projects' | 'switcher' | 'band' | 'setup-failure';
+    entry_point: 'onboarding' | 'projects' | 'switcher' | 'band' | 'setup-failure' | 'outside-agent';
     creation_id?: string;
     duration_ms?: number;
   };
 
-  /** A recovery, not an activation, so it stays out of `project_created`, which the activation funnel is built on. `project_id`, `origin` and `completed_by` are absent for a refusal that never resolved an identity (ONL-2522). */
+  /** A recovery, not an activation, so it stays out of `project_created`, which the activation funnel is built on; a folder an outside agent opens that Onlook held no record of sends both (ONL-3465). `project_id`, `origin` and `completed_by` are absent for a refusal that never resolved an identity (ONL-2522). */
   project_imported: {
     project_id?: string;
     origin?: WorkspaceOrigin;
-    entry_point: ProjectImportEntryPoint;
+    entry_point: ProjectImportTelemetryEntryPoint;
     completed_by?: 'record' | 'git';
     refusal?: ProjectImportRefusalReason;
   };
@@ -342,7 +438,7 @@ export interface TelemetryEventMap {
     duration_ms: number;
     stage: 'setting-up' | 'installing' | 'starting';
     reason: 'canceled' | 'failed';
-    entry_point: 'onboarding' | 'projects';
+    entry_point: BlankCreationEntryPoint;
     failure_step?: BlankCreationStep;
     failure_cause?: BlankCreationCause;
     exit_code?: number;
@@ -356,14 +452,12 @@ export interface TelemetryEventMap {
     error_code?: number;
   };
 
-  workspace_created: {
+  workspace_created: HeadJudgement & {
     project_id: string;
-    head_matches: boolean;
-    base_kind: 'remote' | 'local-main';
   };
 
   /** Setup details stay local: tool output can contain arbitrary repo names and contents. */
-  project_setup_failed: {
+  project_setup_failed: Partial<PreviewDiagnostics> & {
     failure_step?: CopyFailure['step'];
     failure_cause?: CopyFailure['cause'];
     project_id?: string;
@@ -373,13 +467,17 @@ export interface TelemetryEventMap {
     entry_point?: 'onboarding' | 'projects' | 'switcher';
   };
 
-  project_setup_run_completed: {
+  project_setup_run_completed: Partial<PreviewDiagnostics> & {
     project_id?: string;
     action: 'start' | 'stop' | 'restart';
     ok: boolean;
     duration_ms: number;
     failure_stage?: 'prepare' | 'install' | 'start' | 'ready' | 'stop';
     failure_reason?: SetupRunFailureReason;
+  };
+
+  dev_server_exited: Partial<PreviewDiagnostics> & {
+    project_id?: string;
   };
 
   project_setup_installation_checked: {
@@ -418,7 +516,7 @@ export interface TelemetryEventMap {
   };
 
   /** `error_message` only through `scrubMessage`. */
-  preview_ready: {
+  preview_ready: Partial<PreviewDiagnostics> & {
     project_id: string;
     outcome: 'success' | 'failure';
     duration_ms: number;
@@ -542,7 +640,7 @@ export interface TelemetryEventMap {
     moved_distance: number;
   };
 
-  frame_state_changed: {
+  frame_state_changed: Partial<PreviewDiagnostics> & {
     project_id: string;
     state: 'loading' | 'live' | 'unreachable';
     elapsed_ms?: number;
@@ -902,6 +1000,9 @@ export interface TelemetryEventMap {
 
   agent_setup_step: {
     provider: HarnessId;
+    harness?: HarnessId;
+    error_class?: AgentSetupErrorClass;
+    exit_code?: number | null;
     step:
       | 'opened'
       | 'sign_in_started'
@@ -912,11 +1013,15 @@ export interface TelemetryEventMap {
       | 'fallback'
       | 'cancelled'
       | 'install_started'
+      /** A copy an earlier setup had was downloaded again with nobody watching (ONL-3405). */
+      | 'restored'
       | 'skipped';
     browser_choice?: 'default' | 'other';
     outcome?: AgentSetupOutcome;
     entry_point: 'onboarding' | 'editor' | 'settings' | 'startup' | 'unknown';
     reason?: SetupSkipReason;
+    /** Which ChatGPT runtime operation the step belongs to: validating the copy on disk, restoring a vanished one, or a download the designer asked for. */
+    setup_operation?: 'check' | 'restore' | 'install';
   };
 
   /** `setting: 'harness'` is the default agent itself moving; `'model'` is that harness's own model or effort default. `model` and `effort` ride only in the enumerated-id shape. */
@@ -1005,7 +1110,8 @@ export interface TelemetryEventMap {
 
   slow_interaction: Forwarded<'slow_interaction'>;
 
-  canvas_pan_measured: Forwarded<'canvas_pan_measured'>;
+  gpu_measured: GpuProperties;
+  canvas_pan_measured: Forwarded<'canvas_pan_measured'> & GpuProperties;
 
   app_resources_sampled: AppResourcesSample;
 
@@ -1035,9 +1141,29 @@ export interface TelemetryEventMap {
     /** How long the still picture covered the tab; 0 when none was held. */
     freeze_ms: number;
     move_answered_late: boolean;
+    /** Captures taken under the moved view; 0 when none was, including a move refused as not whole. */
+    paint_attempts: number;
+    /** Of those, how many the compositor had not drawn yet (ONL-3431). */
+    undrawn_attempts: number;
+    /** From the first capture under the moved view to the last one's end, waits included. */
+    paint_ms: number;
+    /** Why Chromium was not drawing the Frame's view, whether or not a fresh page then stood in (ONL-3479). */
+    not_drawing: FrameNotDrawing;
   };
 
   process_gone: ProcessGone;
+
+  outside_agent_connected: {
+    client_kind: OutsideAgentClientKind;
+    /** Only on `other`, for the editors `appOf` knows (ONL-3465). */
+    client_app?: OutsideAgentClientApp;
+  };
+
+  outside_agent_tool_called: {
+    client_kind: OutsideAgentClientKind;
+    tool: OutsideAgentTool;
+    outcome: 'ok' | 'error';
+  };
 
   tab_closed: {
     method: 'close_button' | 'hotkey' | 'agent' | 'switch' | 'remove';
@@ -1127,8 +1253,11 @@ export interface TelemetryEventMap {
   };
 
   /** Fired when the visible tab shows a dead end other than the one it last showed, such as "Your app didn't start" or every frame under a server cover (ONL-2686, ONL-3260). */
-  dead_end_shown: {
+  dead_end_shown: Partial<PreviewDiagnostics> & {
+    harness?: HarnessId;
     state: DeadEndState;
+    server_port?: number;
+    cover?: NonNullable<import('@studio/events').ActivationSurfaceReport['dead_end']>['cover'];
     error_class?: DeadEndErrorClass;
     project_id?: string;
   };
@@ -1174,6 +1303,12 @@ export interface TelemetryEventMap {
 
   discover_cta_resolved: Forwarded<'discover_cta_resolved'>;
 
+  outside_agent_setup_step: Forwarded<'outside_agent_setup_step'>;
+
+  agent_setup_card_shown: Record<string, never>;
+
+  agent_setup_card_resolved: Forwarded<'agent_setup_card_resolved'>;
+
   publish_triggered: {
     project_id: string;
     export_type: 'pr' | 'push' | 'merge';
@@ -1204,6 +1339,9 @@ export interface TelemetryEventMap {
     stage: 'check' | 'download' | 'install';
     reason: string;
   };
+  update_check_started: { requested: boolean };
+  update_check_completed: { requested: boolean; outcome: 'available' | 'up_to_date' };
+  update_check_unavailable: { reason: 'unsupported' | 'not_initialized' };
 }
 
 export type TelemetryEventName = keyof TelemetryEventMap;

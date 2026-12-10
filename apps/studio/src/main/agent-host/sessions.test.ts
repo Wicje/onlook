@@ -7,9 +7,11 @@ const {
   forgetSession,
   harnessKey,
   planSession,
+  rememberAcpSession,
   rememberAppServerThread,
   rememberSession,
   resetSessionsCache,
+  storedAcpSession,
   storedAppServerThread,
 } = await import('./sessions.js');
 
@@ -59,6 +61,15 @@ describe('forgetSession', () => {
     forgetSession(a, 'appserver');
 
     expect(storedAppServerThread(a)).toBeUndefined();
+  });
+
+  it('drops the OpenCode session, so the next start cannot resume it', () => {
+    rememberAcpSession(a, 'acp-session-to-forget');
+    expect(storedAcpSession(a)).toBe('acp-session-to-forget');
+
+    forgetSession(a, 'acp');
+
+    expect(storedAcpSession(a)).toBeUndefined();
   });
 
   it('forgets one runtime only — the other keeps its record for the same project', () => {

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'bun:test';
-import { ARTIFACT_SCHEME, ARTIFACTS_PARTITION, type CanvasDocId } from '@studio/events';
+import { ARTIFACT_SCHEME, ARTIFACTS_PARTITION, type CanvasDocId, type CanvasNode } from '@studio/events';
 import { applyGuestPolicies, isDevFrameSrc, watchArtifactGuest, watchGuest } from './index.js';
 import { FRAMES_PARTITION } from './partition.js';
+import { frameBindings } from './bindings.js';
+import { FrameQuoteBook } from '../agent-host/frame-quotes.js';
 
 // Electron builds the guest from `webPreferences` alone; `params` carries the element's
 // attributes and reaches the guest's session not at all, so a key written there is inert.
@@ -147,8 +149,12 @@ function fakeGuest(id: number): {
 function navigableGuest(): {
   contents: Electron.WebContents;
   frameNavigate: (url: string, isMainFrame: boolean) => boolean;
+  navigate: (url: string) => boolean;
+  redirect: (url: string, isMainFrame: boolean) => boolean;
 } {
-  const gates: ((event: { preventDefault: () => void; url: string; isMainFrame: boolean }) => void)[] = [];
+  type NavigationEvent = { preventDefault: () => void; url: string; isMainFrame: boolean };
+  type Gate = (event: NavigationEvent, url: string, inPlace: boolean, isMainFrame: boolean) => void;
+  const gates = new Map<string, Gate[]>();
   const contents = {
     id: 77,
     debugger: { on: (): void => undefined },
@@ -157,27 +163,26 @@ function navigableGuest(): {
     setWindowOpenHandler: (): void => undefined,
     setWebRTCIPHandlingPolicy: (): void => undefined,
     on: (event: string, listener: (payload: never) => void): unknown => {
-      if (event === 'will-frame-navigate') {
-        gates.push(listener as unknown as (typeof gates)[number]);
+      if (event === 'will-frame-navigate' || event === 'will-navigate' || event === 'will-redirect') {
+        const listeners = gates.get(event) ?? [];
+        listeners.push(listener as unknown as Gate);
+        gates.set(event, listeners);
       }
       return contents;
     },
   } as unknown as Electron.WebContents;
 
+  const dispatch = (name: string, url: string, isMainFrame: boolean): boolean => {
+    let prevented = false;
+    const event = { preventDefault: (): void => { prevented = true; }, url, isMainFrame };
+    for (const gate of gates.get(name) ?? []) gate(event, url, false, isMainFrame);
+    return !prevented;
+  };
   return {
     contents,
-    frameNavigate: (url, isMainFrame) => {
-      let prevented = false;
-      const event = {
-        preventDefault: (): void => {
-          prevented = true;
-        },
-        url,
-        isMainFrame,
-      };
-      for (const gate of gates) gate(event);
-      return !prevented;
-    },
+    frameNavigate: (url, isMainFrame) => dispatch('will-frame-navigate', url, isMainFrame),
+    navigate: (url) => dispatch('will-navigate', url, true),
+    redirect: (url, isMainFrame) => dispatch('will-redirect', url, isMainFrame),
   };
 }
 
@@ -186,14 +191,30 @@ describe('a subframe navigation (ONL-2568)', () => {
     // The user's app frames `blob:`, `data:` and `about:srcdoc` for previews and editors;
     // before the artifact gate existed, a dev guest had no navigation gate at all.
     const guest = navigableGuest();
-    watchGuest(guest.contents, { docIdForGuest: () => undefined, frameForGuest: () => undefined, markDirty: () => undefined, loaded: () => undefined });
+    watchGuest(guest.contents, { docIdForGuest: () => undefined, markDirty: () => undefined, loaded: () => undefined });
 
     expect(guest.frameNavigate('blob:http://127.0.0.1:5173/abc', false)).toBe(true);
     expect(guest.frameNavigate('data:text/html,<p>hi', false)).toBe(true);
     expect(guest.frameNavigate('about:srcdoc', false)).toBe(true);
+    expect(guest.frameNavigate(DEV, false)).toBe(true);
     // Its own main frame is still confined to http(s).
     expect(guest.frameNavigate('data:text/html,<p>hi', true)).toBe(false);
-    expect(guest.frameNavigate(DEV, true)).toBe(true);
+    expect(guest.frameNavigate('https://example.test/design', true)).toBe(true);
+  });
+
+  it('denies loopback main-frame navigations and redirects without a project owner', () => {
+    const guest = navigableGuest();
+    watchGuest(guest.contents, { docIdForGuest: () => undefined, markDirty: () => undefined, loaded: () => undefined });
+
+    for (const url of [DEV, 'http://localhost/', 'https://[::1]/']) {
+      expect(guest.frameNavigate(url, true)).toBe(false);
+      expect(guest.navigate(url)).toBe(false);
+      expect(guest.redirect(url, true)).toBe(false);
+      expect(guest.redirect(url, false)).toBe(true);
+    }
+    expect(guest.navigate('https://example.test/design')).toBe(true);
+    expect(guest.redirect('https://example.test/design', true)).toBe(true);
+    expect(guest.redirect('data:text/html,<p>hi', false)).toBe(true);
   });
 
   it('confines an artifact’s iframes to the artifact scheme', () => {
@@ -204,6 +225,9 @@ describe('a subframe navigation (ONL-2568)', () => {
     expect(guest.frameNavigate(`${ARTIFACT_SCHEME}://aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa/pages/two.html`, false)).toBe(
       true,
     );
+    expect(guest.redirect('https://example.test/design', true)).toBe(false);
+    expect(guest.redirect('https://example.test/design', false)).toBe(false);
+    expect(guest.redirect(`${ARTIFACT_SCHEME}://aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa/pages/two.html`, true)).toBe(true);
   });
 });
 
@@ -264,25 +288,75 @@ function fakeArtifactGuest(): {
 }
 
 describe('an artifact guest reports its loads, so a quote on it can lift (ONL-2960)', () => {
-  it('reports a finished load against the node the mirror says holds it', () => {
-    const guest = fakeArtifactGuest();
-    const loads: [string, string][] = [];
-    watchArtifactGuest(guest.contents, {
-      frameForGuest: (webContentsId) => (webContentsId === 99 ? { docId: 'doc-a', frameId: 'a1' } : undefined),
-      loaded: (docId, frameId) => loads.push([docId, frameId]),
-    });
-    guest.fire('did-finish-load');
-    expect(loads).toEqual([['doc-a', 'a1']]);
-  });
-
-  it('reports nothing for a guest the mirror does not know', () => {
+  it('reports nothing for an unbound guest', () => {
     const guest = fakeArtifactGuest();
     const loads: string[] = [];
-    watchArtifactGuest(guest.contents, { frameForGuest: () => undefined, loaded: (_docId, frameId) => loads.push(frameId) });
+    watchArtifactGuest(guest.contents, { loaded: (_docId, frameId) => loads.push(frameId) });
     guest.fire('did-finish-load');
     expect(loads).toEqual([]);
   });
 });
+
+for (const kind of ['browser', 'artifact'] as const) {
+  it(`lifts a ${kind} brief on destination load before any canvas facts, never on its birth load (ONL-3539)`, () => {
+    const guest = kind === 'browser' ? fakeGuest(701) : fakeArtifactGuest();
+    const owner = { id: 702 } as Electron.WebContents;
+    const url = kind === 'browser' ? 'https://example.test/plans' : `${ARTIFACT_SCHEME}://aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa/plans.html`;
+    const node: CanvasNode = {
+      id: 'plans', pageId: 'unvisited', name: 'Plans', x: 0, y: 0, width: 800, height: 600, order: 0,
+      ...(kind === 'browser'
+        ? { kind, content: { homeUrl: url } }
+        : { kind, content: { artifactId: 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa', title: 'Plans', pagePath: 'plans.html' } }),
+    };
+    Object.assign(guest.contents, { hostWebContents: owner });
+    const triggers: string[] = [];
+    const quotes = new FrameQuoteBook({
+      emit: () => undefined, lifted: (_cwd, _ms, _kind, trigger) => triggers.push(trigger),
+      now: () => 0, liftsAtTurnEnd: () => kind === 'browser', showsPage: () => false,
+    });
+    const target = kind === 'browser'
+      ? { id: node.id, kind: 'frame' as const, homeUrl: url }
+      : { id: node.id, kind: 'artifact' as const, artifactId: 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa' };
+    const loaded = (docId: string, frameId: string): void => {
+      expect(docId).toBe('doc-load');
+      quotes.guestLoaded('/frame-load-test', frameId);
+    };
+    if (kind === 'browser') watchGuest(guest.contents, { docIdForGuest: () => undefined, markDirty: () => undefined, loaded });
+    else watchArtifactGuest(guest.contents, { loaded });
+    try {
+      const params: Record<string, string> = { src: frameBindings.issue(owner, 'doc-load', node, url)! };
+      expect(frameBindings.prepare(owner, {}, params)).toBe(true);
+      frameBindings.created(guest.contents);
+      frameBindings.navigating(guest.contents, params['src']!);
+      frameBindings.attached(owner, guest.contents);
+      expect(frameBindings.loaded(guest.contents, params['src']!)).toBe(url);
+      quotes.place('/frame-load-test', target, 'Three plans for a growing project.');
+      const event = { sessionId: 'session', eventId: 'event', seq: 1, ts: 0, cwd: '/frame-load-test', turnId: 'turn' };
+      if (kind === 'browser') quotes.observe('/frame-load-test', { ...event, type: 'turn.ended' });
+      else quotes.artifactWritten('/frame-load-test', 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa');
+      guest.fire('did-finish-load');
+      expect(triggers).toEqual([]);
+      expect(quotes.view('/frame-load-test').byFrame[node.id]).toBeDefined();
+      expect(frameBindings.activate(guest.contents, url)).toBe(true);
+      frameBindings.navigating(guest.contents, url);
+      frameBindings.navigated(guest.contents, url);
+      guest.fire('did-finish-load');
+      expect(triggers).toEqual(['page_load']);
+      expect(quotes.view('/frame-load-test').byFrame).toEqual({});
+      quotes.place('/frame-load-test', target, 'An updated comparison.');
+      if (kind === 'browser') quotes.observe('/frame-load-test', { ...event, type: 'turn.ended' });
+      else quotes.artifactWritten('/frame-load-test', 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa');
+      frameBindings.navigating(guest.contents, url);
+      frameBindings.navigated(guest.contents, url);
+      guest.fire('did-finish-load');
+      expect(triggers).toEqual(['page_load', 'page_load']);
+      expect(quotes.view('/frame-load-test').byFrame).toEqual({});
+    } finally {
+      frameBindings.forget(owner);
+      frameBindings.destroyed(guest.contents);
+    }
+  });
+}
 
 describe('an artifact guest reaches nothing (ONL-2568)', () => {
   it('denies a window open and hands the URL to no external handler', () => {
@@ -319,9 +393,9 @@ describe('an artifact guest reaches nothing (ONL-2568)', () => {
 describe('a dev guest stays on its own schemes (ONL-2568)', () => {
   it('refuses a navigation to the artifact scheme', () => {
     const guest = fakeArtifactGuest();
-    watchGuest(guest.contents, { docIdForGuest: () => undefined, frameForGuest: () => undefined, markDirty: () => undefined, loaded: () => undefined });
+    watchGuest(guest.contents, { docIdForGuest: () => undefined, markDirty: () => undefined, loaded: () => undefined });
 
-    expect(guest.navigate('http://127.0.0.1:5173/next')).toBe(true);
+    expect(guest.navigate('https://example.com/next')).toBe(true);
     expect(guest.navigate(`${ARTIFACT_SCHEME}://aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa/pages/index.html`)).toBe(false);
     expect(guest.navigate('file:///etc/passwd')).toBe(false);
   });
@@ -336,7 +410,6 @@ function watched(
     watch: (contents) =>
       watchGuest(contents, {
         docIdForGuest: (webContentsId) => guests[webContentsId],
-        frameForGuest: () => undefined,
         markDirty: (docId) => marked.push(docId),
         loaded: () => undefined,
       }),

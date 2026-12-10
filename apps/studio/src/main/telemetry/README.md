@@ -1,5 +1,19 @@
 # Telemetry properties
 
+## Performance
+
+Typing summaries attribute Event Timing entries only to captured, non-composing keyboard interactions in the same measurement window. Pointer interactions and unmatched or retired entries do not enter the typing buckets. Slow interactions keep timing and layout measurements, without script attribution.
+
+Resource readings run every five minutes. The first reading is sent immediately; subsequent reports summarize up to twelve readings or one hour, with a partial report on shutdown. Existing memory, CPU, process-count, tab-count and webview-count fields hold medians; their `_min` and `_max` companions hold extrema. `sample_count` counts successful readings and `window_ms` sums their measured durations. Machine-state labels describe the latest reading.
+
+`tab_mb_max` and `tab_mb_median` are the largest and the median tab of one reading, each tab counted with its Frames, and they keep that meaning across a report; `tab_mb_max_min` and `tab_mb_max_max` bound the largest tab over the window. The tab class's own `tab_mb` therefore takes no `_min` or `_max`, because `_max` over it would name the field `tab_mb_max` already holds.
+
+A reading always takes Electron's own processes, Frames included, from `app.getAppMetrics()` in process. macOS and Linux also read `/bin/ps` for the processes Onlook starts outside Electron. Windows reads no process list, because every list it offers runs a program per reading, which a measurement must not cost: there `claude_cli_*`, `codex_*` and `terminal_*` are `null`, never `0`, `dev_server_*` covers the supervisor Onlook starts rather than the command it runs, and `total_mb` and `total_cpu_pct` cover Electron's processes alone. A measure no reading in a report's window could take stays `null` through its median, `_min` and `_max`. Only fixed process classes reach telemetry; no command line, path or process name does.
+
+Canceling quit leaves sampling active. Accepted quit flushes the partial report before telemetry shuts down. Turning analytics off stops sampling and discards unreported readings; turning it back on starts a fresh CPU baseline and report window.
+
+Utility exits carry an allowlisted `utility_service`, never the raw service name. Canvas reports retain per-window p50, p95 and p99 frame intervals. Per-window percentiles do not reconstruct exact pooled percentiles across windows.
+
 ## Workspace properties
 
 Events about a Workspace carry two properties. Neither contains a repository name, URL, path or account id.
@@ -30,3 +44,7 @@ With the `web-attribution-link` flag off, Onlook sends `web_attribution_candidat
 `onboarding_screen_shown` and `onboarding_screen_passed` name the screen (`ONBOARDING_SCREENS` in `packages/events/src/onboarding.ts`). A screen counts as shown only while the sign-in prompt isn't covering it. `visit` above 1 means the person came back with Back. `is_first_launch` is the same reading as on `app_opened`.
 
 `onboarding_survey_answered` carries the question key and an option key from `FOUND_US_OPTIONS`; any other answer sends nothing here. Text typed for "other" goes to the provider with the answer and is never sent as usage data; only `has_detail` records that it exists. The person property `found_us` keeps the first answer. The survey screen appears only when the provider declares the `survey` capability, and answers are recorded only for a signed-in account.
+
+## Outside agents
+
+`outside_agent_connected` is one `initialize` from an agent app, so an app that starts its servers with every session, as Claude Code does, sends one per session, and an app sent back to initialize after an update changed Onlook's tools sends another: count installs, not connections. `outside_agent_tool_called` is one tool call with its name and whether it worked. `client_kind` on both is read from the name the app connects with; on a connection of kind `other`, `client_app` names VS Code or Zed when the name is theirs. `outside_agent_setup_step` is a step of setting an app up in Onlook, from onboarding, the Projects screen or settings; its `client_kind` is the app the person picked, which can differ from what that app reports. A folder an outside agent opens sends `project_imported` with `entry_point: 'outside-agent'`, and also `project_created` when Onlook held no record of it (`completed_by: 'git'`); a Project an outside agent makes sends `project_created`.

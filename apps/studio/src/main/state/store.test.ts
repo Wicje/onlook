@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import * as files from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it, jest } from 'bun:test';
-import { cleanupTempFixtures, makeStateRoot } from '@studio/fixtures';
+import { afterAll, afterEach, describe, expect, it, jest, mock, spyOn } from 'bun:test';
+import { cleanupTempFixtures, makeStateRoot, until } from '@studio/fixtures';
+import * as stateFiles from './file.js';
 
 const { defineDomain, flushAllDomains } = await import('./store.js');
 
@@ -33,6 +35,102 @@ function makeDomain(
 describe('state store', () => {
   afterEach(() => {
     jest.useRealTimers();
+    mock.restore();
+  });
+
+  for (const code of ['EIO', 'EACCES']) {
+    it(`preserves unreadable state through a failed save and recovers after ${code}`, () => {
+      const { domain, path } = makeDomain(`read-recovery-${code}`);
+      const bytes = '{ "version": 2, "data": {"label":"saved","count":3} }\n';
+      writeFileSync(path, bytes);
+      const originalRead = stateFiles.readStateFile;
+      let unreadable = true;
+      spyOn(stateFiles, 'readStateFile').mockImplementation((...args) => {
+        if (args[0] === path && unreadable) throw Object.assign(new Error('read unavailable'), { code });
+        return originalRead(...args);
+      });
+
+      expect(domain.read()).toEqual({ label: 'fallback', count: 0 });
+      expect(domain.degraded()).toBe(true);
+      const update = mock((value: Thing) => ({ ...value, count: value.count + 1 }));
+      expect(() => domain.update(update)).toThrow('read unavailable');
+      expect(update).not.toHaveBeenCalled();
+      unreadable = false;
+      expect(() => domain.write({ label: 'fallback', count: 1 })).toThrow('read unavailable');
+      expect(readFileSync(path, 'utf8')).toBe(bytes);
+      domain.update((value) => ({ ...value, count: value.count + 1 }));
+      expect(domain.degraded()).toBe(false);
+      expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({ label: 'saved', count: 4 });
+    });
+  }
+
+  it('keeps original bytes when a save fails and retains all entries on retry', () => {
+    const { domain, path } = makeDomain('write-recovery');
+    const bytes = '{ "version": 2, "data": {"label":"saved","count":3} }\n';
+    writeFileSync(path, bytes);
+    expect(domain.read()).toEqual({ label: 'saved', count: 3 });
+    const write = spyOn(stateFiles, 'writeStateFile').mockImplementationOnce(() => {
+      throw Object.assign(new Error('write unavailable'), { code: 'EIO' });
+    });
+    expect(() => domain.update((value) => ({ ...value, count: 4 }))).toThrow('write unavailable');
+    expect(readFileSync(path, 'utf8')).toBe(bytes);
+    write.mockRestore();
+    domain.update((value) => ({ ...value, count: 5 }));
+    expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({ label: 'saved', count: 5 });
+  });
+
+  it('never schedules a debounced save of unreadable state and recovers on update', async () => {
+    const { domain, path } = makeDomain('debounced-read-recovery', { debounceMs: 5_000 });
+    const bytes = '{"version":2,"data":{"label":"saved","count":3}}\n';
+    writeFileSync(path, bytes);
+    const originalRead = stateFiles.readStateFile;
+    const read = spyOn(stateFiles, 'readStateFile').mockImplementation((...args) => {
+      if (args[0] === path) throw Object.assign(new Error('read unavailable'), { code: 'EIO' });
+      return originalRead(...args);
+    });
+    const seen = mock();
+    domain.subscribe(seen);
+    domain.write({ label: 'fallback', count: 1 });
+    const update = mock((value: Thing) => ({ ...value, count: 1 }));
+    domain.update(update);
+    expect(update).not.toHaveBeenCalled();
+    expect(seen).not.toHaveBeenCalled();
+    await domain.flush();
+    read.mockRestore();
+    await domain.flush();
+    expect(readFileSync(path, 'utf8')).toBe(bytes);
+    domain.update((value) => ({ ...value, count: value.count + 1 }));
+    await domain.flush();
+    expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({ label: 'saved', count: 4 });
+  });
+
+  it('retains original bytes through a failed debounced write and retry', async () => {
+    const { domain, path } = makeDomain('debounced-write-recovery', { debounceMs: 5_000 });
+    const bytes = '{"version":2,"data":{"label":"saved","count":3}}\n';
+    writeFileSync(path, bytes);
+    const write = spyOn(stateFiles, 'writeStateFileAsync').mockRejectedValueOnce(new Error('write unavailable'));
+    domain.update((value) => ({ ...value, count: 4 }));
+    await domain.flush();
+    expect(readFileSync(path, 'utf8')).toBe(bytes);
+    write.mockRestore();
+    domain.update((value) => ({ ...value, count: 5 }));
+    await domain.flush();
+    expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({ label: 'saved', count: 5 });
+  });
+
+  it('never overwrites corrupt bytes when quarantine fails', () => {
+    const { domain, path } = makeDomain('failed-quarantine');
+    const bytes = '{ invalid json';
+    writeFileSync(path, bytes);
+    const rename = spyOn(files, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('rename unavailable'), { code: 'EACCES' });
+    });
+    expect(domain.read()).toEqual({ label: 'fallback', count: 0 });
+    expect(() => domain.write({ label: 'new', count: 1 })).toThrow();
+    expect(readFileSync(path, 'utf8')).toBe(bytes);
+    rename.mockRestore();
+    domain.update((value) => ({ ...value, count: 1 }));
+    expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({ label: 'fallback', count: 1 });
   });
 
   it('writes a value and reads it back from disk', () => {
@@ -116,7 +214,7 @@ describe('state store', () => {
     expect(readdirSync(root).filter((f) => f.includes('.corrupt-'))).toHaveLength(1);
   });
 
-  it('leaves a newer version unchanged across reads, migration, writes, flush and erase', () => {
+  it('leaves a newer version unchanged across reads, migration, writes, flush and erase', async () => {
     let migrations = 0;
     const { domain, path, root } = makeDomain('future', {
       debounceMs: 50,
@@ -129,9 +227,9 @@ describe('state store', () => {
     writeFileSync(path, bytes);
     expect(domain.read()).toEqual({ label: 'fallback', count: 0 });
     domain.write({ label: 'local', count: 1 });
-    domain.flush();
-    domain.erase();
-    domain.reset();
+    await domain.flush();
+    await domain.erase();
+    await domain.reset();
     expect(migrations).toBe(0);
     expect(readFileSync(path, 'utf8')).toBe(bytes);
     expect(readdirSync(root)).toEqual(['future.json']);
@@ -181,7 +279,7 @@ describe('state store', () => {
     expect(existsSync(path)).toBe(false);
   });
 
-  it('lands a debounced write on disk once its window passes, and not before', () => {
+  it('lands a debounced write on disk once its window passes, and not before', async () => {
     jest.useFakeTimers();
     const { domain, path } = makeDomain('debounce-lands', { debounceMs: 50 });
     domain.write({ label: 'pending', count: 3 });
@@ -189,24 +287,26 @@ describe('state store', () => {
     jest.advanceTimersByTime(49);
     expect(existsSync(path)).toBe(false);
     jest.advanceTimersByTime(1);
+    jest.useRealTimers();
+    await until(async () => existsSync(path), (exists) => exists, { what: 'the automatic save', limitMs: 2_000, everyMs: 5 });
     expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({ label: 'pending', count: 3 });
   });
 
-  it('flushAllDomains writes a value still inside its debounce window', () => {
+  it('flushAllDomains writes a value still inside its debounce window', async () => {
     const { domain, path } = makeDomain('flush', { debounceMs: 5_000 });
     domain.write({ label: 'quitting', count: 4 });
     expect(existsSync(path)).toBe(false);
 
-    flushAllDomains();
+    await flushAllDomains();
     expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({ label: 'quitting', count: 4 });
   });
 
-  it('reset flushes a pending write rather than discarding it', () => {
+  it('reset flushes a pending write rather than discarding it', async () => {
     const { domain, path } = makeDomain('reset-flush', { debounceMs: 5_000 });
     domain.write({ label: 'must-survive', count: 7 });
     expect(existsSync(path)).toBe(false);
 
-    domain.reset();
+    await domain.reset();
     expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({
       label: 'must-survive',
       count: 7,
@@ -214,12 +314,45 @@ describe('state store', () => {
     expect(domain.read()).toEqual({ label: 'must-survive', count: 7 });
   });
 
-  it('erase leaves nothing for flushAllDomains to write back', () => {
+  it('keeps a newer write when an earlier asynchronous reset completes', async () => {
+    const { domain, path } = makeDomain('reset-stale', { debounceMs: 50 });
+    domain.write({ label: 'old', count: 1 });
+    const resetting = domain.reset();
+    domain.write({ label: 'new', count: 2 });
+    await resetting;
+    expect(domain.read()).toEqual({ label: 'new', count: 2 });
+    await domain.flush();
+    expect(JSON.parse(readFileSync(path, 'utf8')).data).toEqual({ label: 'new', count: 2 });
+  });
+
+  it('cancels an asynchronous save before erase and never resurrects the file', async () => {
+    const { domain, path } = makeDomain('erase-in-flight', { debounceMs: 50 });
+    domain.write({ label: 'pending', count: 1 });
+    const saving = domain.flush();
+    await domain.erase();
+    await saving;
+    await domain.flush();
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('saves a queued value to its original path when the state root changes', async () => {
+    const first = makeStateRoot({ name: 'domain-owner-first' });
+    const second = makeStateRoot({ name: 'domain-owner-second' });
+    let root = first;
+    const domain = defineDomain({ name: 'owned', version: 1, root: () => root, fallback: () => 0, debounceMs: 50 });
+    domain.write(1);
+    root = second;
+    await domain.reset();
+    expect(JSON.parse(readFileSync(join(first, 'owned.json'), 'utf8')).data).toBe(1);
+    expect(existsSync(join(second, 'owned.json'))).toBe(false);
+  });
+
+  it('erase leaves nothing for flushAllDomains to write back', async () => {
     const { domain, path } = makeDomain('erase-flush', { debounceMs: 5_000 });
     domain.write({ label: 'pending-at-reset', count: 2 });
 
-    domain.erase();
-    flushAllDomains();
+    await domain.erase();
+    await flushAllDomains();
     expect(existsSync(path)).toBe(false);
   });
 

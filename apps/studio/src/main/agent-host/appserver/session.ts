@@ -12,6 +12,7 @@ import type {
   ElementEvidence,
   MidTurnPolicy,
   ModelChoice,
+  ModelSelection,
   PromptAttachment,
   PromptOrigin,
   QuestionAnswers,
@@ -20,16 +21,20 @@ import type {
   ToolStatus,
   WelcomeProject,
 } from '@studio/events';
-import { asksQuestion } from '@studio/events';
+import { asksQuestion, modelSelectionFor, pickedModel, resolveDefaultModel } from '@studio/events';
 import { QUESTION_TOOL } from '../reduce.js';
 import { classifyDestructiveGit } from '../destructive-git.js';
 import { recordPermissionDecided, recordSetupApprovalWithheld } from '../session-telemetry.js';
 import { withheldSetupTool } from '../../project-setup/approval.js';
+import { validateDeleteProjectFiles } from '../delete-project-file.js';
+import { DELETE_PROJECT_FILE_TOOL_NAME } from '../tool-names.js';
 
 import { briefing, type StarterBriefing } from '../../../instructions/context.js';
 import { sessionBriefingContext } from '../briefing-context.js';
 import { t } from '@studio/i18n';
 import { userEnv } from '../../env/shell-env.js';
+import { wslProject } from '../../env/wsl.js';
+import { checkWslTools } from '../../env/wsl-tools.js';
 import { log } from '../../log/index.js';
 import type { AgentBackend, BackendState, ModelPick } from '../backend.js';
 import type { StudioToolSinks } from '../studio-tools.js';
@@ -44,7 +49,7 @@ import {
   type DynamicToolResult,
 } from './tools.js';
 import { EventLog, SESSION_CLOSED, settleUndelivered } from '../event-log.js';
-import { publishChangedSkills, recordQuestionReply, settleQuestionPark, type PublishedSkills } from '../session-core.js';
+import { publishChangedSkills, publishModelCatalog, recordQuestionReply, settleQuestionPark, type PublishedSkills } from '../session-core.js';
 import type { SessionEndSummary, TurnSummary } from '../event-log.js';
 import type { SessionErrorCode } from '@studio/events';
 import {
@@ -109,7 +114,7 @@ export interface AppServerSessionOptions {
   readonly tools?: StudioToolSinks;
   readonly reasoningSummary?: string;
   readonly setupProblem?: string;
-  readonly prepare?: () => Promise<void>;
+  readonly prepare?: () => Promise<void | false>;
   readonly connect?: (
     handlers: TransportHandlers,
     spawn: () => Promise<SpawnOptions>,
@@ -176,6 +181,8 @@ export class AppServerSession implements AgentBackend {
   >();
   private readonly dismissing = new Set<string>();
   private readonly runTool?: (tool: string, args: unknown) => Promise<DynamicToolResult>;
+  /** The signal a running tool holds; a Stop aborts it and arms a fresh one for whatever comes next (ONL-3400). */
+  private toolCancels = new AbortController();
   private readonly toolTitles: Record<string, string>;
   private transport?: SessionTransport;
   private skills: AgentSkill[] = [];
@@ -196,7 +203,7 @@ export class AppServerSession implements AgentBackend {
   private get outstanding(): number { return this.lifecycle.outstanding; }
   private get threadActive(): boolean { return this.lifecycle.threadActive; }
   private get interruptPending(): boolean { return this.lifecycle.interruptPending; }
-  private prepared = false;
+  private startup: 'pending' | 'ready' | 'setup-required' = 'pending';
   private pendingPromptId?: string;
   private runSeq = 0;
   /** Each `run()` holds one unit of `outstanding` under the epoch it entered on; `stopStreaming()` moves it on (ONL-2925). */
@@ -226,7 +233,8 @@ export class AppServerSession implements AgentBackend {
   private readonly steersInFlight = new Set<string>();
   private readonly steersAwaitingTurn = new Set<string>();
   private readonly addressableWaiters = new Set<() => void>();
-  private model?: string;
+  private modelSelection: ModelSelection;
+  private defaultModel: string | undefined;
   private effort?: EffortLevel;
   /** `open()` is not awaited by the host; `run()` awaits this or a prompt is silently dropped. */
   private ready?: Promise<void>;
@@ -234,8 +242,8 @@ export class AppServerSession implements AgentBackend {
   constructor(options: AppServerSessionOptions) {
     this.opts = options;
     this.cwd = options.cwd;
-    this.model = options.model;
-    this.runTool = options.tools ? appServerToolRunner(options.tools) : undefined;
+    this.modelSelection = modelSelectionFor(options.model);
+    this.runTool = options.tools ? appServerToolRunner(options.tools, () => this.toolCancels.signal) : undefined;
     this.toolTitles = options.tools ? appServerToolTitles(options.tools) : {};
     this.log = new EventLog({
       sessionId: this.id,
@@ -262,10 +270,11 @@ export class AppServerSession implements AgentBackend {
   }
 
   get events(): readonly StudioEvent[] {
-    return this.log.since();
+    return this.log.events;
   }
 
   get isRestoringTranscript(): boolean { return this.log.isRestoringTranscript; }
+  get storedRows(): number { return this.log.storedRows; }
   get isStreaming(): boolean {
     return this.streaming;
   }
@@ -303,18 +312,18 @@ export class AppServerSession implements AgentBackend {
   }
 
   open(): void {
+    // Above the refusal below, so a missing install and a broken one show the same screen (ONL-2925).
+    // First of all, so the saved rows are the session's leading rows and the next save appends (ONL-3441).
+    this.restoreTranscript();
     this.log.push({
       type: 'session.started',
       cwd: this.cwd,
-      model: this.opts.model,
+      modelSelection: this.modelSelection,
       harnessId: 'codex',
       permissionMode: APPSERVER_SANDBOX,
     });
     // The renderer refuses to send until a connection is reported.
     this.opts.onConnection({ status: 'ok', harness: 'codex' });
-
-    // Above the refusal below, so a missing install and a broken one show the same screen (ONL-2925).
-    this.restoreTranscript();
     this.log.push({ type: 'session.settings', connectors: null });
     if (this.opts.setupProblem !== undefined) {
       if (this.restored === undefined && this.opts.workspace) this.welcome(this.opts.workspace);
@@ -330,7 +339,7 @@ export class AppServerSession implements AgentBackend {
       this.reportError(t('chat.codex.failedToStart'), 'spawn_failed');
       this.stopStreaming();
     }).finally(() => {
-      this.prepared = true;
+      if (this.startup === 'pending') this.startup = 'ready';
     });
   }
 
@@ -343,14 +352,6 @@ export class AppServerSession implements AgentBackend {
     if (thread === undefined) return;
     this.restored = thread;
     this.log.restore(rows);
-    // Re-announced: the restored stream carries its own stale `session.started`.
-    this.log.push({
-      type: 'session.started',
-      cwd: this.cwd,
-      model: this.opts.model,
-      harnessId: 'codex',
-      permissionMode: APPSERVER_SANDBOX,
-    });
   }
 
   async unsubscribeThread(timeoutMs = 10_000): Promise<unknown> {
@@ -430,7 +431,7 @@ export class AppServerSession implements AgentBackend {
     // Registered before the wait below: a frame arriving first would otherwise call this steer delivered (ONL-2596).
     if (this.turnId === undefined) this.steersAwaitingTurn.add(messageId);
     // `STEER_ADDRESSABLE_MS` is sized for a `turn/start` round trip, and a runtime still installing outlasts it (ONL-2925).
-    if (!this.prepared) await this.ready;
+    if (this.startup === 'pending') await this.ready;
     const addressableUntil = Date.now() + STEER_ADDRESSABLE_MS;
     while (this.turnId === undefined) {
       const ready = await this.addressable(Math.max(0, addressableUntil - Date.now()));
@@ -575,8 +576,9 @@ export class AppServerSession implements AgentBackend {
   }
 
   async setModel(model: string): Promise<ModelPick> {
-    this.model = model;
-    this.log.push({ type: 'session.settings', model });
+    if (this.closed) return { accepted: false };
+    this.modelSelection = { kind: 'picked', model };
+    this.log.push({ type: 'session.settings', modelSelection: this.modelSelection });
     return Promise.resolve({ accepted: true });
   }
 
@@ -588,6 +590,8 @@ export class AppServerSession implements AgentBackend {
 
   async interrupt(): Promise<void> {
     this.lifecycle.dispatch({ type: 'interrupt' });
+    this.log.interruptFileChanges();
+    this.cancelRunningTools();
     this.steersInFlight.clear();
     this.setMidTurn('refuse');
     this.settleParked();
@@ -614,14 +618,26 @@ export class AppServerSession implements AgentBackend {
     }).catch(() => {});
   }
 
+  private cancelRunningTools(): void {
+    const running = this.toolCancels;
+    this.toolCancels = new AbortController();
+    running.abort();
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
+    this.log.closeFileChanges();
     this.lifecycle.dispatch({ type: 'close' });
+    this.cancelRunningTools();
+    // A closed session arms nothing: a tool reaching the runner after it holds an aborted signal (ONL-3400).
+    this.toolCancels.abort();
     this.connectors?.close();
     this.connectorSignIn?.close();
     this.steersInFlight.clear();
     this.wakeAddressable();
     const wasStreaming = this.streaming;
+    // Nothing else ends a block on this path, and an interrupted turn leaves one open (ONL-3441).
+    this.log.settleStreamedBlocks();
     this.settleParked();
     settleUndelivered(this.log, this.undelivered, 'discarded');
     // The turn this close killed, before the teardown await, on the same grounds the
@@ -813,12 +829,12 @@ export class AppServerSession implements AgentBackend {
         | { data?: WireModel[] }
         | undefined;
       const data = response?.data;
-      if (!Array.isArray(data)) return;
+      if (!Array.isArray(data) || this.closed) return;
 
       const models: ModelChoice[] = data
         .filter((model) => model.hidden !== true)
         .flatMap((model) => {
-          const value = model.id ?? model.model;
+          const value = model.model ?? model.id;
           if (value === undefined) return [];
           const levels = (model.supportedReasoningEfforts ?? [])
             .map((option) => option.reasoningEffort)
@@ -834,15 +850,16 @@ export class AppServerSession implements AgentBackend {
           ];
         });
 
-      // A session reporting no model renders the composer's Anthropic default (ONL-2020).
       const fallback = data.find((model) => model.isDefault === true);
-      const chosen = this.model ?? fallback?.id ?? fallback?.model;
-      this.log.push({
-        type: 'session.settings',
+      const providerDefault = fallback?.model ?? fallback?.id;
+      this.defaultModel = resolveDefaultModel('codex', models, providerDefault)?.model;
+      this.modelSelection = publishModelCatalog(
+        this.log,
         models,
-        ...(chosen === undefined ? {} : { model: chosen }),
-      });
-      this.model ??= chosen;
+        pickedModel(this.modelSelection),
+        providerDefault,
+        'codex',
+      );
     } catch {}
   }
 
@@ -876,16 +893,19 @@ export class AppServerSession implements AgentBackend {
     }
   }
 
-  private publishThreadSettings(thread: ThreadResponse | undefined): void {
-    if (thread === undefined) return;
+  private publishThreadSettings(thread: ThreadResponse | undefined, owner: ModelSelection): void {
+    if (thread === undefined || this.closed) return;
     const model = thread.model;
     const effort = thread.reasoningEffort;
-    if (model === undefined && effort === undefined) return;
-    if (model !== undefined) this.model = model;
+    const modelSelection = model !== undefined && this.modelSelection === owner
+      ? modelSelectionFor(pickedModel(owner), model)
+      : undefined;
+    if (modelSelection === undefined && effort === undefined) return;
+    if (modelSelection !== undefined) this.modelSelection = modelSelection;
     if (effort !== undefined) this.effort = effort;
     this.log.push({
       type: 'session.settings',
-      ...(model === undefined ? {} : { model }),
+      ...(modelSelection === undefined ? {} : { modelSelection }),
       ...(effort === undefined ? {} : { effort }),
     });
   }
@@ -898,10 +918,17 @@ export class AppServerSession implements AgentBackend {
   }
 
   private async start(): Promise<void> {
-    await this.opts.prepare?.();
+    const preparation = await this.opts.prepare?.();
     if (this.closed) return;
-    const resolved = resolveCodex(this.opts.codexRoot);
-    const health = checkHealth(resolved, this.opts.codexRoot);
+    if (preparation === false) {
+      this.startup = 'setup-required';
+      this.opts.onConnection({ status: 'cli_missing', harness: 'codex' });
+      return;
+    }
+    const wsl = wslProject(this.cwd);
+    if (wsl !== undefined) await checkWslTools(this.cwd, ['codex']);
+    const resolved = wsl === undefined ? resolveCodex(this.opts.codexRoot) : { bin: 'codex', descriptor: null, via: 'explicit-binary' as const };
+    const health = wsl === undefined ? checkHealth(resolved, this.opts.codexRoot) : { ok: true, problems: [] };
     if (!health.ok || resolved === null) {
       logger.warn('start refused: codex is not usable', { problems: health.problems.join('; ') });
       this.reportError(t('chat.codex.unusable'), 'cli_missing');
@@ -909,7 +936,7 @@ export class AppServerSession implements AgentBackend {
     }
 
     const config: Record<string, string> = {
-      [`projects.${JSON.stringify(this.cwd)}.trust_level`]: '"untrusted"',
+      [`projects.${JSON.stringify(wsl?.linuxPath ?? this.cwd)}.trust_level`]: '"untrusted"',
       // Default mode gates `request_user_input` at call time behind this flag (ONL-2215).
       'features.default_mode_request_user_input': 'true',
     };
@@ -1068,10 +1095,11 @@ export class AppServerSession implements AgentBackend {
 
     const toolSpecs = this.opts.tools ? appServerToolSpecs(this.opts.tools) : [];
     const briefingText = briefing(this.opts.workspace, {
-      ...sessionBriefingContext('codex'),
+      ...sessionBriefingContext('codex', this.cwd),
       ...(this.opts.starter === undefined ? {} : { starter: this.opts.starter }),
     });
 
+    const model = pickedModel(this.modelSelection) ?? this.defaultModel;
     const params = {
       cwd: this.cwd,
       // Kebab-case here; the per-turn `sandboxPolicy` in `run()` is camel-case.
@@ -1083,9 +1111,10 @@ export class AppServerSession implements AgentBackend {
       ...(briefingText === undefined ? {} : { developerInstructions: briefingText }),
       // Thread-level only; a resume cannot change the set.
       ...(toolSpecs.length === 0 ? {} : { dynamicTools: toolSpecs }),
-      ...(this.model === undefined ? {} : { model: this.model }),
+      ...(model === undefined ? {} : { model }),
     };
 
+    const modelOwner = this.modelSelection;
     const resumeId = storedAppServerThread(this.cwd);
     let thread: ThreadResponse | undefined;
     if (resumeId !== undefined) {
@@ -1111,7 +1140,8 @@ export class AppServerSession implements AgentBackend {
       const message = this.promptedBeforeThread ? t('chat.codex.cannotContinueAfterPrompt') : t('chat.codex.cannotContinue');
       if (marked !== true) this.log.push({ type: 'session.boundary', message, threadId: lost });
     } else if (!resumed) {
-      clearTranscript(this.cwd, 'appserver');
+      clearTranscript(this.cwd, 'appserver', this.log.events);
+      this.log.forgetStoredRows();
       // GC, not a workspace delete: the Claude drawer may still reference these images (ONL-2124).
       scheduleGc();
       if (this.opts.workspace) this.welcome(this.opts.workspace);
@@ -1119,7 +1149,7 @@ export class AppServerSession implements AgentBackend {
 
     const path = thread?.thread?.path;
     if (typeof path === 'string' && path !== '') this.savedAt = path;
-    this.publishThreadSettings(thread);
+    this.publishThreadSettings(thread, modelOwner);
     // Published beside the backend that enforces it; one entry means the control has no choice to offer (ONL-2190).
     this.log.push({
       type: 'session.settings',
@@ -1158,7 +1188,7 @@ export class AppServerSession implements AgentBackend {
       void this.connectors.refresh();
     }
     if (this.threadId !== undefined) {
-      rememberAppServerThread(this.cwd, this.threadId, this.model);
+      rememberAppServerThread(this.cwd, this.threadId, pickedModel(this.modelSelection));
     }
     if (this.threadId !== undefined) {
       this.capture = openCapture({
@@ -1186,10 +1216,16 @@ export class AppServerSession implements AgentBackend {
   }
 
   private onHostTool(call: HostToolCall): void {
-    // The row first: the approval card groups under the row carrying its `toolCallId` and renders nowhere without it.
+    const deletion = call.tool === DELETE_PROJECT_FILE_TOOL_NAME ? validateDeleteProjectFiles(this.cwd, call.args) : undefined;
+    if (deletion?.ok === false) {
+      this.transport?.respond(call.requestId, { success: false, contentItems: [{ type: 'inputText', text: deletion.reason }] });
+      return;
+    }
+    if (deletion?.ok) call = { ...call, args: { paths: deletion.paths } };
     this.log.ensureToolStart(call.callId, call.tool, call.args, 'in_progress' as ToolStatus, {
       source: 'stream',
     });
+    const deletePaths = deletion?.ok ? deletion.paths : undefined;
     const withheld = withheldSetupTool(this.cwd, call.tool);
     if (withheld !== undefined) {
       recordSetupApprovalWithheld({ cwd: this.cwd, tool: withheld, harness: 'appserver' });
@@ -1206,8 +1242,9 @@ export class AppServerSession implements AgentBackend {
       requestId,
       toolCallId: call.callId,
       toolName: call.tool,
-      description: this.toolTitles[call.tool] ?? call.tool,
+      description: (deletePaths?.length ?? 0) > 1 ? t('chat.permission.deleteFiles') : this.toolTitles[call.tool] ?? call.tool,
       input: (call.args ?? {}) as Record<string, unknown>,
+      ...(deletePaths === undefined ? {} : { deletePaths }),
       options: [
         { optionId: 'allow_once', label: t('chat.permission.approve'), kind: 'allow_once' },
         { optionId: 'reject_once', label: t('chat.permission.deny'), kind: 'reject_once' },
@@ -1319,7 +1356,7 @@ export class AppServerSession implements AgentBackend {
     let ending: 'error' | 'interrupted' = 'error';
     try {
       // The install this waits on is Studio's, and it outlasts the provider-silence window on its own (ONL-2925).
-      const holding = !this.prepared;
+      const holding = this.startup === 'pending';
       if (holding) this.log.holdTurnSilence();
       try {
         await this.ready;
@@ -1339,6 +1376,10 @@ export class AppServerSession implements AgentBackend {
         this.discardPrompt(queuedMessageId);
         return;
       }
+      if (this.startup === 'setup-required') {
+        this.discardPrompt(queuedMessageId);
+        return;
+      }
       if (this.transport === undefined || this.threadId === undefined) {
         this.reportError(t('chat.codex.notRunning'), 'unknown');
         this.discardPrompt(queuedMessageId);
@@ -1352,13 +1393,14 @@ export class AppServerSession implements AgentBackend {
         method: 'turn/start',
         params: { promptChars: modelText.length, imageCount: attachments.length },
       });
+      const model = pickedModel(this.modelSelection) ?? this.defaultModel;
       const started = (await this.transport.request('turn/start', {
         threadId: this.threadId,
         input,
         // Without this the turn inherits a restricted policy and an agent-started dev server dies on EPERM (ONL-2069).
         sandboxPolicy: { type: 'dangerFullAccess' },
         // Sent every turn and omitted when unset: a null clears the thread's resolved value (ONL-2071).
-        ...(this.model === undefined ? {} : { model: this.model }),
+        ...(model === undefined ? {} : { model }),
         ...(this.effort === undefined ? {} : { effort: this.effort }),
       })) as { turn?: { id?: string } } | undefined;
       running = true;

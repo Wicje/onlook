@@ -45,8 +45,10 @@ function peekPage(
         ok: false,
         reason:
           `frame ${frameId} is on page "${offPage.name}", which the canvas is not showing, so its ` +
-          `page is not mounted. The frame is still there: list_frames reports it, and it can be ` +
-          `moved, renamed and removed by id.`,
+          `page is not mounted. Live reads, evaluation and setup scripts are unavailable off-page. ` +
+          `Use capture_frame without setup_script for a fresh screenshot of its saved URL without ` +
+          `switching Pages. The frame is still there: list_frames reports it, and it can be moved, ` +
+          `renamed and removed by id.`,
       },
     };
   }
@@ -122,6 +124,8 @@ export interface CaptureDeps {
   artifactId?: string;
   offPage?: OffPage;
   revealed?: RevealFacts;
+  setupScript?: string;
+  signal?: AbortSignal;
   run?: (deps: GuestCommandDeps) => Promise<FrameCaptureResult>;
 }
 
@@ -130,7 +134,9 @@ export async function captureFrame(deps: CaptureDeps): Promise<FrameCaptureResul
   const { mirror, docId, frameId, offPage } = deps;
   const run = deps.run ?? captureGuest;
 
-  const peeked = peekPage(mirror, docId, frameId, offPage);
+  const peeked = deps.setupScript === undefined
+    ? peekPage(mirror, docId, frameId, offPage)
+    : admitScriptPage(mirror, docId, frameId, offPage, deps.artifactId);
   if ('refusal' in peeked) return peeked.refusal;
 
   return run({
@@ -138,6 +144,8 @@ export async function captureFrame(deps: CaptureDeps): Promise<FrameCaptureResul
     webContentsId: peeked.facts.webContentsId,
     ...(deps.artifactId === undefined ? {} : { artifactId: deps.artifactId }),
     ...(deps.revealed === undefined ? {} : { revealed: deps.revealed }),
+    ...(deps.setupScript === undefined ? {} : { setupScript: deps.setupScript }),
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
   });
 }
 

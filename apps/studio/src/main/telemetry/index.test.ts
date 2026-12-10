@@ -1,7 +1,8 @@
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import os from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import type { AppLike } from './index.js';
 
@@ -11,6 +12,7 @@ const {
   adoptSessionId,
   capture,
   captureDurable,
+  checkLaunchEnvironment,
   correlation,
   currentSessionId,
   currentTelemetryConfig,
@@ -35,7 +37,7 @@ const { views, workspaceOf } = await import('../tabs/views.js');
 const { rememberProject, resetWorkspaceCache } = await import('../workspace/store.js');
 const { isUuidV7 } = await import('./session-id.js');
 const { primeFlags, resetFlagsForTesting } = await import('../flags/index.js');
-const { outboxDir, pendingBatches, readBatch } = await import('./outbox.js');
+const { batchGrant, outboxDir, pendingBatches, readBatch } = await import('./outbox.js');
 const { analyticsEnabled, dismissTipsPill, resetSettingsCache, setAnalyticsEnabled } = await import('../settings/state.js');
 const { readWebAttribution } = await import('./attribution.js');
 const { createQuitTeardown } = await import('../quit-teardown.js');
@@ -60,9 +62,10 @@ function fakeApp(userData: string): AppLike {
   };
 }
 
+const ANALYTICS_KEY = 'STUDIO_POSTHOG_KEY';
 const ENV_KEYS = [
   'STUDIO_STATE_ROOT',
-  'STUDIO_POSTHOG_KEY',
+  ANALYTICS_KEY,
   'STUDIO_POSTHOG_HOST',
   'STUDIO_TELEMETRY',
   'MAIN_VITE_POSTHOG_KEY',
@@ -99,6 +102,68 @@ describe('analytics consent', () => {
     }) as unknown as typeof fetch;
     return posted;
   }
+
+  it.each(['consent refresh', 'consent withdrawal and regrant', 'telemetry reset and reinit'] as const)(
+    'ignores a stale startup enumeration after %s',
+    async (transition) => {
+      const stale = Promise.withResolvers<string[]>();
+      const current = Promise.withResolvers<string[]>();
+      const readDirectory = spyOn(fsPromises, 'readdir')
+        .mockImplementationOnce((() => stale.promise) as unknown as typeof fsPromises.readdir)
+        .mockImplementationOnce((() => current.promise) as unknown as typeof fsPromises.readdir);
+      try {
+        process.env[ANALYTICS_KEY] = 'phc_test';
+        offline();
+        initTelemetry();
+        expect(await captureDurable('dead_end_shown', { state: 'other' })).toBe('queued');
+        const original = pendingBatches();
+        expect(original).toHaveLength(1);
+        const originalGrant = batchGrant(original[0]!);
+        expect(originalGrant).toBeDefined();
+
+        if (transition === 'telemetry reset and reinit') {
+          relaunch();
+        } else {
+          if (transition === 'consent withdrawal and regrant') {
+            setAnalyticsEnabled(false);
+            refreshTelemetryConsent();
+            expect(pendingBatches()).toEqual([]);
+            setAnalyticsEnabled(true);
+          }
+          refreshTelemetryConsent();
+        }
+        expect(readDirectory).toHaveBeenCalledTimes(2);
+        expect(await captureDurable('frame_tool_armed', {})).toBe('queued');
+        const paths = pendingBatches();
+        expect(paths).toHaveLength(transition === 'telemetry reset and reinit' ? 2 : 1);
+        const saved = paths.map((path) => readBatch(path));
+        expect(saved.every((batch) => batch !== undefined)).toBe(true);
+        if (transition === 'consent withdrawal and regrant') {
+          expect(batchGrant(paths[0]!)).not.toBe(originalGrant);
+        } else {
+          expect(batchGrant(paths[0]!)).toBe(originalGrant);
+        }
+
+        const posted = recordPosts();
+        const names = paths.map((path) => basename(path));
+        stale.resolve(names);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(posted).toEqual([]);
+        expect(pendingBatches()).toEqual(paths);
+
+        current.resolve(names);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(posted.map((body) => JSON.parse(body).batch)).toEqual(saved);
+        expect(pendingBatches()).toEqual([]);
+        await flush();
+        expect(posted.map((body) => JSON.parse(body).batch)).toEqual(saved);
+      } finally {
+        stale.resolve([]);
+        current.resolve([]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    },
+  );
 
   it('never sends a withdrawn batch whose file could not be erased, and keeps delivering new events', async () => {
     process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
@@ -605,6 +670,72 @@ it('keeps legacy plain install ids and writes new ids in an envelope', () => {
 });
 
 describe('super properties', () => {
+  it('does not start deferred environment probes or publish an old check after consent is withdrawn', async () => {
+    process.env[ANALYTICS_KEY] = 'phc_test';
+    initTelemetry();
+    let finishXcode!: (result: { ok: boolean; out: string }) => void;
+    const xcode = new Promise<{ ok: boolean; out: string }>((resolve) => { finishXcode = resolve; });
+    const commands: string[] = [];
+    let probeSignal: AbortSignal | undefined;
+    let resolutions = 0;
+    const check = checkLaunchEnvironment({
+      platform: 'darwin', release: '25.1.0', arch: 'arm64', env: async () => ({ PATH: '/usr/bin' }),
+      resolves: () => { resolutions += 1; return false; },
+      run: async (bin, _args, _env, signal?: AbortSignal) => {
+        commands.push(bin);
+        probeSignal = signal;
+        return bin === 'xcode-select' ? xcode : { ok: false, out: '' };
+      },
+    });
+    await Promise.resolve();
+    expect(commands).toEqual(['xcode-select', 'node', 'npm']);
+    setAnalyticsEnabled(false);
+    refreshTelemetryConsent();
+    expect(probeSignal?.aborted).toBe(true);
+    setAnalyticsEnabled(true);
+    refreshTelemetryConsent();
+    finishXcode({ ok: true, out: '' });
+    await check;
+    expect(commands).toEqual(['xcode-select', 'node', 'npm']);
+    expect(resolutions).toBe(0);
+    expect(peekQueueForTesting().some(({ event }) => event === 'environment_checked')).toBe(false);
+  });
+
+  it.each(['no-key', 'switch-off', 'analytics-off'])('environment subprocesses are skipped when analytics is %s', async (mode) => {
+    if (mode !== 'no-key') process.env[ANALYTICS_KEY] = 'phc_test';
+    if (mode === 'switch-off') process.env['STUDIO_TELEMETRY'] = '0';
+    if (mode === 'analytics-off') setAnalyticsEnabled(false);
+    prepareTelemetry();
+    const unexpected = (): never => { throw new Error('Environment diagnostics must not read the machine'); };
+    await checkLaunchEnvironment({ platform: 'darwin', release: '25.1.0', arch: 'arm64', env: unexpected, resolves: unexpected, run: unexpected });
+    expect(peekQueueForTesting()).toEqual([]);
+  });
+
+  it('environment fields are emitted once and never attached to other events', async () => {
+    process.env[ANALYTICS_KEY] = 'phc_test';
+    initTelemetry();
+    let probes = 0;
+    const readers = { platform: 'linux' as const, release: '6.1.0', arch: 'x64', env: async () => ({ PATH: '/usr/bin' }), resolves: () => false, run: async () => { probes += 1; return { ok: false, out: '' }; } };
+    setAnalyticsEnabled(false);
+    await checkLaunchEnvironment(readers);
+    expect(probes).toBe(0);
+    setAnalyticsEnabled(true);
+    await checkLaunchEnvironment(readers);
+    await checkLaunchEnvironment(readers);
+    expect(probes).toBe(3);
+    capture('frame_tool_armed', {});
+    capture('project_folder_refused', { reason: 'no-base-ref', entry_point: 'onboarding' });
+    const events = peekQueueForTesting();
+    expect(events.filter(({ event }) => event === 'environment_checked')).toHaveLength(1);
+    const diagnostics = events.find(({ event }) => event === 'environment_checked')!;
+    expect(diagnostics.properties).toMatchObject({ git_present: false, node_present: false, path_entry_count: 1 });
+    for (const event of events.filter(({ event }) => event !== 'environment_checked')) {
+      for (const key of ['git_present', 'git_version', 'git_source', 'node_present', 'node_version', 'npm_present', 'path_entry_count', 'git_on_path', 'node_on_path', 'shell', 'windows_build', 'developer_mode', 'long_paths_enabled']) {
+        expect(event.properties).not.toHaveProperty(key);
+      }
+    }
+  });
+
   it('includes cached machine properties on every event without the raw CPU model', () => {
     process.env['STUDIO_POSTHOG_KEY'] = 'phc_test';
     const model = 'Apple M4 Max';
@@ -701,7 +832,9 @@ describe('super properties', () => {
     }
     for (const event of events) {
       expect(event.properties['platform']).not.toBe(process.platform);
-      expect(event.properties['os']).toBeUndefined();
+      expect(event.properties).not.toHaveProperty('git_present');
+      expect(event.properties).not.toHaveProperty('path_entry_count');
+      expect(event.properties).not.toHaveProperty('os_version');
     }
   });
 });
@@ -1062,13 +1195,15 @@ const REPORT = {
   $ip: null,
 } as const;
 
-const hangingFetch = (): { started: () => number } => {
+const hangingFetch = (): { started: () => number; first: Promise<void> } => {
   let started = 0;
+  const first = Promise.withResolvers<void>();
   globalThis.fetch = (() => {
     started += 1;
+    first.resolve();
     return new Promise(() => {});
   }) as unknown as typeof fetch;
-  return { started: () => started };
+  return { started: () => started, first: first.promise };
 };
 
 describe('captureDurable (ONL-2350)', () => {
@@ -1140,9 +1275,10 @@ describe('captureDurable (ONL-2350)', () => {
 
     capture('frame_tool_armed', {});
     void flush();
+    await network.first;
     capture('frame_tool_armed', {});
     void flush();
-    expect(pendingBatches()).toHaveLength(2);
+    expect(pendingBatches()).toHaveLength(0);
 
     // A macrotask sentinel: an answer that waited on the hung replay can never win this race.
     const answer = await Promise.race([

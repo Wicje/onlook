@@ -26,6 +26,7 @@ export interface ProjectSetupSnapshot {
   verified: VersionedProjectSetup | null;
   state: 'idle' | 'preparing' | 'installing' | 'starting' | 'running' | 'stopping' | 'failed';
   failure: ProjectSetupFailure | null;
+  portMoves?: { from: number; to: number }[];
 }
 
 export interface ProjectSetupAction {
@@ -101,6 +102,11 @@ export function isSameSetupFailure(a: ProjectSetupFailure | null, b: ProjectSetu
 export type ProjectSetupAskResult = { ok: true } | { ok: false; reason: 'busy' | 'unavailable' | 'not-applicable' | 'no-project' };
 
 const IN_FLIGHT = new Set<ProjectSetupSnapshot['state']>(['preparing', 'installing', 'starting', 'stopping']);
+
+/** A saved script with nothing in flight can be rebuilt from scratch; main sends the redo as a fresh setup ask, with the first-run prompt. */
+export function canRedoProjectSetup(snapshot: ProjectSetupSnapshot): boolean {
+  return snapshot.saved !== null && !IN_FLIGHT.has(snapshot.state) && projectSetupAskKind(snapshot) === null;
+}
 
 /**
  * What this project's agent can be asked for: the first script, or a fix for the failure the saved

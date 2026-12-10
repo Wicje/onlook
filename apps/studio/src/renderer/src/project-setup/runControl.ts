@@ -3,6 +3,10 @@ import { promptedEntries, startPromptEntryIds } from '../server/store.js';
 import { runFeedback } from '../server/runFeedbackStore.js';
 import { studio } from '../bridge.js';
 
+export function projectRunUrls(entries: readonly ServerEntryState[]): string[] {
+  return entries.flatMap((entry) => entry.ports.map((port) => port.origin));
+}
+
 export function projectRunIntent(
   isEngaged: boolean,
   hasSavedSetup: boolean,
@@ -24,6 +28,16 @@ export function reportProjectRunIntent(
   bridge: Pick<StudioBridge, 'serverIntent'> = studio(),
 ): void {
   const intent = projectRunIntent(isEngaged, hasSavedSetup, entries, frameUrls);
+  reportRunIntent(intent, hasSavedSetup, entries, frameUrls, bridge);
+}
+
+export function reportRunIntent(
+  intent: RunIntent,
+  hasSavedSetup: boolean,
+  entries: readonly ServerEntryState[],
+  frameUrls: readonly string[],
+  bridge: Pick<StudioBridge, 'serverIntent'> = studio(),
+): void {
   const starterIds = !hasSavedSetup && intent.press === 'start' && intent.entryIds === undefined
     ? promptedEntries(entries, frameUrls).filter((entry) => entry.ownership === 'studio-started').map((entry) => entry.entryId)
     : [];

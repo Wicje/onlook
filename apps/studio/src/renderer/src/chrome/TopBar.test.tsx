@@ -10,10 +10,11 @@ const noop = (): void => {};
 
 const APP_MENU = <AppMenuView sections={appMenuSections(['new-tab', 'quit'], [], true)} onCommand={noop} onHelp={noop} />;
 
-function bar(slots: ChromeSlots, isHome = true, update?: UpdateState, windowControls: WindowControlsEdge = 'leading'): string {
+function bar(slots: ChromeSlots, isHome = true, update?: UpdateState, windowControls: WindowControlsEdge = 'leading', history: { canGoBack?: boolean; canGoForward?: boolean } = {}): string {
   return renderToStaticMarkup(
     <TopBarView
-      update={update ? <UpdatePillView state={update} onRestart={noop} /> : null}
+      {...history}
+      update={update ? <UpdatePillView state={update} onRestart={noop} onRetry={noop} /> : null}
       appMenu={APP_MENU}
       tabs={[]}
       activeTabId="home"
@@ -33,6 +34,12 @@ function bar(slots: ChromeSlots, isHome = true, update?: UpdateState, windowCont
       onGitPick={noop}
     />,
   );
+}
+
+function tagOf(markup: string, testId: string): string {
+  const at = markup.indexOf(`data-testid="${testId}"`);
+  if (at === -1) return '';
+  return markup.slice(markup.lastIndexOf('<', at), markup.indexOf('>', at) + 1);
 }
 
 const ONBOARDING: ChromeSlots = { blendsIntoScreen: true };
@@ -73,12 +80,20 @@ describe('the app menu (ONL-3127)', () => {
 });
 
 it('draws a contrasting restart spinner, not another clickable button', () => {
-  const markup = renderToStaticMarkup(<UpdatePillView state={{ status: 'downloaded' }} onRestart={noop} isRestarting />);
+  const markup = renderToStaticMarkup(<UpdatePillView state={{ status: 'downloaded' }} onRestart={noop} onRetry={noop} isRestarting />);
   const spinner = markup.match(/<span[^>]*data-testid="update-restart-spinner"[^>]*>/)?.[0];
   expect(spinner).toContain('color:var(--studio-update-ink)');
   expect(markup).toContain('aria-busy="true"');
   expect(markup).not.toContain('<button');
   expect(markup).toContain('data-testid="update-restart-spinner"');
+});
+
+it('makes authorization guidance a retry button without making ordinary errors clickable', () => {
+  const refused = bar(ONBOARDING, true, { status: 'error', message: 'UPDATE_AUTHORIZATION_DENIED' });
+  expect(refused).toMatch(/<button[^>]*data-testid="topbar-update"/);
+  expect(refused).toContain('Update needs administrator access. Click to retry.');
+  const ordinary = bar(ONBOARDING, true, { status: 'error', message: 'download interrupted' });
+  expect(ordinary).not.toMatch(/<button[^>]*data-testid="topbar-update"/);
 });
 
 describe('Projects control visibility (ONL-2625)', () => {
@@ -101,13 +116,19 @@ describe('Projects control visibility (ONL-2625)', () => {
     const markup = bar({ showFolder: true, rails: { left: false, right: false } }, false);
     expect(markup).toContain('data-testid="topbar-folder"');
     expect(markup).not.toContain('aria-pressed="true"');
-    expect(markup).not.toContain('aria-disabled="true"');
+    expect(tagOf(markup, 'topbar-folder')).not.toContain('aria-disabled');
   });
 
   it('restores both rail controls with the editor slots', () => {
     const markup = bar({ showFolder: true, rails: { left: false, right: false } }, false);
     expect(markup).toContain('data-testid="topbar-rail-left"');
     expect(markup).toContain('data-testid="topbar-rail-right"');
+  });
+
+  it('draws no chat-panel control for a tab with no right rail to open (ONL-3462)', () => {
+    const markup = bar({ showFolder: true, rails: { left: false, right: true, hasRight: false } }, false);
+    expect(markup).toContain('data-testid="topbar-rail-left"');
+    expect(markup).not.toContain('data-testid="topbar-rail-right"');
   });
 
   it('keeps the control present but inert while the editor switches projects', () => {
@@ -145,4 +166,20 @@ describe('Band fill (ONL-2625)', () => {
       expect(markup).toContain('data-testid="topbar-divider"');
     },
   );
+});
+
+describe('back and forward', () => {
+  const EDITOR: ChromeSlots = { showFolder: true, rails: { left: false, right: false } };
+
+  it('are both inert with no history', () => {
+    const markup = bar(EDITOR, false);
+    expect(tagOf(markup, 'topbar-back')).toContain('aria-disabled="true"');
+    expect(tagOf(markup, 'topbar-forward')).toContain('aria-disabled="true"');
+  });
+
+  it('each answers only when there is somewhere to go', () => {
+    const markup = bar(EDITOR, false, undefined, 'leading', { canGoBack: true });
+    expect(tagOf(markup, 'topbar-back')).not.toContain('aria-disabled');
+    expect(tagOf(markup, 'topbar-forward')).toContain('aria-disabled="true"');
+  });
 });

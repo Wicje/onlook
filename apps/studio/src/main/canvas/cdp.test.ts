@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { runInNewContext } from 'node:vm';
 import { session } from 'electron';
 import { ARTIFACTS_PARTITION } from '@studio/events';
 import { framesSession } from '../frames/partition.js';
@@ -13,6 +14,7 @@ import {
   type GuestSource,
 } from './cdp.js';
 import { seatTabFreezer, type RevealFacts } from './capture-view.js';
+import { NOT_DRAWING_PREFIX, seatTabDrawing } from './not-drawing.js';
 
 interface FakeImage {
   isEmpty(): boolean;
@@ -47,6 +49,7 @@ const fakeImage = (base64: string, empty = false, size = { width: 800, height: 6
 };
 
 interface FakeGuest {
+  id: number;
   hostWebContents?: unknown;
   attached: boolean;
   attachCount: number;
@@ -92,6 +95,7 @@ interface FakeOptions {
 function fakeGuest(options: FakeOptions = {}): FakeGuest {
   const listeners = new Map<string, (() => void)[]>();
   const guest: FakeGuest = {
+    id: 1,
     attached: options.alreadyAttached ?? false,
     attachCount: 0,
     detachCount: 0,
@@ -146,6 +150,376 @@ function fakeGuest(options: FakeOptions = {}): FakeGuest {
 
 const sourceFor = (guest: FakeGuest | undefined): GuestSource =>
   (() => guest) as unknown as GuestSource;
+
+const passDeadline = <Value>(work: Promise<Value>): Promise<Value> => work;
+
+it('restores live scroll after capturing a setup script, including a failed capture', async () => {
+  for (const fails of [false, true]) {
+    const steps: string[] = [];
+    let captures = 0;
+    const guest = fakeGuest({
+      respond: async (method) => {
+        if (method === 'Runtime.evaluate') steps.push('setup');
+        return { result: { value: 'ready' } };
+      },
+      capture: async () => {
+        captures += 1;
+        steps.push('capture');
+        if (fails && captures === 1) throw new Error('capture failed');
+        return fakeImage('QUJD');
+      },
+    });
+    const isolated = guest.executeJavaScriptInIsolatedWorld;
+    guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+      if (scripts[0]?.code.includes('onlookCaptureScroll')) {
+        steps.push(scripts[0].code.includes('delete') ? 'restore' : 'save');
+        return true;
+      }
+      return isolated(world, scripts);
+    };
+    const result = await captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', withDeadline: passDeadline });
+    expect(result.ok).toBe(!fails);
+    if (!fails) expect(result).toMatchObject({ pngBase64: 'QUJD' });
+    expect(steps).toEqual(['save', 'setup', 'capture', 'restore']);
+    expect(guest.attached).toBe(false);
+    expect(guest.detachCount).toBe(1);
+    expect((await evaluateInGuest({ ...deps(guest, 1), withDeadline: passDeadline }, '1 + 1')).ok).toBe(true);
+    expect((await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).ok).toBe(true);
+  }
+});
+
+it('restores after setup failure or cancellation without taking a picture', async () => {
+  for (const cancelled of [false, true]) {
+    const turn = new AbortController();
+    const steps: string[] = [];
+    let evaluations = 0;
+    const guest = fakeGuest({ respond: async (method) => {
+      if (method !== 'Runtime.evaluate') return {};
+      evaluations += 1;
+      if (evaluations !== 1) return { result: { value: 'ready' } };
+      if (cancelled) turn.abort();
+      return cancelled ? { result: { value: 'ready' } } : { exceptionDetails: { text: 'setup failed' } };
+    } });
+    const isolated = guest.executeJavaScriptInIsolatedWorld;
+    guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+      if (!scripts[0]?.code.includes('onlookCaptureScroll')) return isolated(world, scripts);
+      steps.push(scripts[0]?.code.includes('delete') ? 'restore' : 'save');
+      return true;
+    };
+    const result = await captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', signal: turn.signal, withDeadline: passDeadline });
+    expect(result.ok).toBe(false);
+    expect(guest.captureRects).toEqual([]);
+    expect(steps).toEqual(['save', 'restore']);
+    expect(guest.attached).toBe(false);
+    expect(guest.detachCount).toBe(1);
+    expect((await evaluateInGuest({ ...deps(guest, 1), withDeadline: passDeadline }, '1 + 1')).ok).toBe(true);
+    expect((await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).ok).toBe(true);
+  }
+});
+
+it.each([false, true])('queues overlapping setup captures first-in first-out and returns both screenshots (hosted: %s)', async (hosted) => {
+  const pending = Promise.withResolvers<unknown>();
+  const started = Promise.withResolvers<void>();
+  const steps: string[] = [];
+  let setups = 0;
+  let captures = 0;
+  const guest = fakeGuest({
+    respond: async (method) => {
+      if (method !== 'Runtime.evaluate') return {};
+      setups += 1;
+      steps.push(`setup ${setups}`);
+      if (setups === 1) {
+        started.resolve();
+        return pending.promise;
+      }
+      return { result: { value: 'ready' } };
+    },
+    capture: async () => {
+      captures += 1;
+      steps.push(`capture ${captures}`);
+      return fakeImage(captures === 1 ? 'QUJD' : 'REVG');
+    },
+  });
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+    if (!scripts[0]?.code.includes('onlookCaptureScroll')) return isolated(world, scripts);
+    steps.push(scripts[0].code.includes('delete') ? 'restore' : 'save');
+    return true;
+  };
+  const unseat = hosted ? hostedBy(guest, []) : () => {};
+  try {
+    const first = captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', withDeadline: passDeadline });
+    await started.promise;
+    const second = captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 100)', withDeadline: passDeadline });
+    pending.resolve({ result: { value: 'ready' } });
+    const results = await Promise.all([first, second]);
+    expect(results[0]).toMatchObject({ ok: true, pngBase64: 'QUJD' });
+    expect(results[1]).toMatchObject({ ok: true, pngBase64: 'REVG' });
+    expect(steps).toEqual(['save', 'setup 1', 'capture 1', 'restore', 'save', 'setup 2', 'capture 2', 'restore']);
+    expect(guest.attached).toBe(false);
+    expect(guest.attachCount).toBe(2);
+    expect(guest.detachCount).toBe(2);
+  } finally {
+    unseat();
+  }
+});
+
+it('does not start setup on a cancelled turn or when saving scroll failed', async () => {
+  for (const cancelled of [false, true]) {
+    const turn = new AbortController();
+    if (cancelled) turn.abort();
+    const guest = fakeGuest({ isolatedThrows: 'page gone' });
+    const result = await captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', signal: turn.signal, withDeadline: passDeadline });
+    expect(result.ok).toBe(false);
+    expect(guest.attachCount).toBe(0);
+    expect(guest.captureRects).toEqual([]);
+  }
+});
+
+it('refuses a snapshot without confirmation that scroll was saved', async () => {
+  const guest = fakeGuest();
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) =>
+    scripts[0]?.code.includes('onlookCaptureScroll') ? undefined : isolated(world, scripts);
+  expect(await captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', withDeadline: passDeadline })).toMatchObject({
+    ok: false, reason: 'the frame could not save its scroll position',
+  });
+  expect(guest.attachCount).toBe(0);
+  expect(guest.captureRects).toEqual([]);
+  expect((await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).ok).toBe(true);
+});
+
+it('returns a good screenshot even when restoring scroll fails', async () => {
+  const steps: string[] = [];
+  const guest = fakeGuest({ capture: async () => {
+    steps.push('capture');
+    return fakeImage('QUJD');
+  } });
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+    if (!scripts[0]?.code.includes('onlookCaptureScroll')) return isolated(world, scripts);
+    if (scripts[0].code.includes('delete')) {
+      steps.push('restore');
+      throw new Error('restoration failed');
+    }
+    steps.push('save');
+    return true;
+  };
+  expect(await captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', withDeadline: passDeadline })).toMatchObject({
+    ok: true, pngBase64: 'QUJD',
+  });
+  expect(steps).toEqual(['save', 'capture', 'restore']);
+  expect(guest.attached).toBe(false);
+  expect((await evaluateInGuest({ ...deps(guest, 1), withDeadline: passDeadline }, '1 + 1')).ok).toBe(true);
+  expect((await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).ok).toBe(true);
+});
+
+it('keeps setup exception contents out of the capture failure reason', async () => {
+  const detail = 'synthetic page-only exception';
+  const guest = fakeGuest({ respond: async () => ({ exceptionDetails: { text: detail } }) });
+  guest.executeJavaScriptInIsolatedWorld = async () => true;
+  const result = await captureGuest({ ...deps(guest, 1), setupScript: 'throw new Error()', withDeadline: passDeadline });
+  expect(result).toMatchObject({ ok: false, reason: 'the setup script could not run', setup: { ok: false, reason: `the script threw in the page: ${detail}` } });
+});
+
+it('restores after the setup deadline and immediately allows evaluate and capture without waiting for late setup', async () => {
+  const evaluation = Promise.withResolvers<unknown>();
+  const deadlines: number[] = [];
+  const steps: string[] = [];
+  const timeoutReason = 'the page did not respond in time — it may be stuck in a loop or blocked by a dialog';
+  let evaluations = 0;
+  let top = 140;
+  let saved = 0;
+  const guest = fakeGuest({ respond: async (method) => {
+    if (method !== 'Runtime.evaluate') return {};
+    evaluations += 1;
+    if (evaluations !== 1) return { result: { value: 2 } };
+    steps.push('setup');
+    top = 800;
+    return evaluation.promise;
+  } });
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+    if (!scripts[0]?.code.includes('onlookCaptureScroll')) return isolated(world, scripts);
+    if (scripts[0].code.includes('delete')) {
+      steps.push('restore');
+      top = saved;
+    } else {
+      steps.push('save');
+      saved = top;
+    }
+    return true;
+  };
+  const withDeadline = <Value>(work: Promise<Value>, ms: number, reason?: string): Promise<Value> => {
+    deadlines.push(ms);
+    return deadlines.length === 2 ? Promise.reject(new Error(reason ?? timeoutReason)) : work;
+  };
+  const result = await captureGuest({ ...deps(guest, 1), setupScript: 'delayedScroll()', withDeadline });
+  expect(result).toMatchObject({
+    ok: false,
+    reason: 'the setup script could not run',
+    setup: { ok: false, reason: timeoutReason },
+  });
+  expect(deadlines).toEqual([20_000, 20_000, 20_000]);
+  expect(steps).toEqual(['save', 'setup', 'restore']);
+  expect(top).toBe(140);
+  expect(guest.captureRects).toEqual([]);
+  expect(guest.attached).toBe(false);
+  expect(guest.attachCount).toBe(1);
+  expect(guest.detachCount).toBe(1);
+  expect(await evaluateInGuest({ ...deps(guest, 1), withDeadline: passDeadline }, '1 + 1')).toEqual({ ok: true, value: '2' });
+  expect(await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).toEqual({ ok: true, pngBase64: 'iVBORw0KGgo=' });
+  expect(guest.attached).toBe(false);
+  expect(guest.detachCount).toBe(2);
+});
+
+it('answers a save deadline without starting setup and immediately allows the next command', async () => {
+  const saving = Promise.withResolvers<unknown>();
+  const deadlines: number[] = [];
+  const guest = fakeGuest();
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+    if (!scripts[0]?.code.includes('onlookCaptureScroll')) return isolated(world, scripts);
+    return scripts[0].code.includes('delete') ? true : saving.promise;
+  };
+  const withDeadline = <Value>(work: Promise<Value>, ms: number): Promise<Value> => {
+    deadlines.push(ms);
+    return deadlines.length === 1 ? Promise.reject(new Error('saving scroll timed out')) : work;
+  };
+  expect((await captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', withDeadline })).ok).toBe(false);
+  expect(deadlines[0]).toBe(20_000);
+  expect(guest.attachCount).toBe(0);
+  expect(guest.captureRects).toEqual([]);
+  expect((await evaluateInGuest({ ...deps(guest, 1), withDeadline: passDeadline }, '1 + 1')).ok).toBe(true);
+  expect((await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).ok).toBe(true);
+});
+
+it('returns a good screenshot at the restore deadline without waiting for late restoration', async () => {
+  const restoring = Promise.withResolvers<unknown>();
+  const deadlines: number[] = [];
+  const steps: string[] = [];
+  let restoreStarted = false;
+  const guest = fakeGuest({ capture: async () => {
+    steps.push('capture');
+    return fakeImage('QUJD');
+  } });
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+    if (!scripts[0]?.code.includes('onlookCaptureScroll')) return isolated(world, scripts);
+    if (scripts[0].code.includes('delete')) {
+      steps.push('restore');
+      restoreStarted = true;
+      return restoring.promise;
+    }
+    steps.push('save');
+    return true;
+  };
+  const withDeadline = <Value>(work: Promise<Value>, ms: number): Promise<Value> => {
+    deadlines.push(ms);
+    return restoreStarted ? Promise.reject(new Error('restoring scroll timed out')) : work;
+  };
+  expect(await captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', withDeadline })).toMatchObject({
+    ok: true, pngBase64: 'QUJD',
+  });
+  expect(deadlines.at(-1)).toBe(20_000);
+  expect(steps).toEqual(['save', 'capture', 'restore']);
+  expect(guest.attached).toBe(false);
+  expect((await evaluateInGuest({ ...deps(guest, 1), withDeadline: passDeadline }, '1 + 1')).ok).toBe(true);
+  expect((await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).ok).toBe(true);
+});
+
+it('reports a capture deadline as a capture failure after setup finished and still restores scroll', async () => {
+  const image = Promise.withResolvers<FakeImage>();
+  const steps: string[] = [];
+  let captureStarted = false;
+  let timedOut = false;
+  const guest = fakeGuest({
+    respond: async () => {
+      steps.push('setup');
+      return { result: { value: 'ready' } };
+    },
+    capture: async () => {
+      steps.push('capture');
+      captureStarted = true;
+      return timedOut ? fakeImage('QUJD') : image.promise;
+    },
+  });
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+    if (!scripts[0]?.code.includes('onlookCaptureScroll')) return isolated(world, scripts);
+    steps.push(scripts[0].code.includes('delete') ? 'restore' : 'save');
+    return true;
+  };
+  const withDeadline = <Value>(work: Promise<Value>, ms: number, reason?: string): Promise<Value> => {
+    if (captureStarted && !timedOut) {
+      timedOut = true;
+      expect(ms).toBe(4_000);
+      return Promise.reject(new Error(reason ?? 'missing capture timeout reason'));
+    }
+    return work;
+  };
+  const revealed: RevealFacts = { viewMoved: false, revealMs: 0, geometry: null };
+  const result = await captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', withDeadline, revealed });
+  expect(result).toMatchObject({
+    ok: false,
+    reason: expect.stringContaining('FRAME_CAPTURE_TIMEOUT:'),
+    setup: { ok: true, value: '"ready"' },
+  });
+  expect(revealed.stalledStep).toBe('capture');
+  expect(steps).toEqual(['save', 'setup', 'capture', 'restore']);
+  expect(guest.attached).toBe(false);
+  expect((await evaluateInGuest({ ...deps(guest, 1), withDeadline: passDeadline }, '1 + 1')).ok).toBe(true);
+  expect((await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).ok).toBe(true);
+});
+
+it('does not restore the previous document after setup navigates', async () => {
+  const makePage = (top: number) => {
+    const page = { scrollX: 0, scrollY: top, document: { querySelectorAll: () => [] }, window: { scrollTo: ({ top }: { top: number }) => { page.scrollY = top; } } };
+    return page;
+  };
+  let page = makePage(120);
+  const previous = page;
+  const guest = fakeGuest({ respond: async () => {
+    page.scrollY = 900;
+    page = makePage(250);
+    throw new Error('Execution context was destroyed');
+  } });
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+    const code = scripts[0]?.code;
+    return code?.includes('onlookCaptureScroll') ? runInNewContext(code, page) : isolated(world, scripts);
+  };
+  const result = await captureGuest({ ...deps(guest, 1), setupScript: 'location.reload()', withDeadline: passDeadline });
+  expect(result.ok).toBe(true);
+  expect(result.setup).toMatchObject({ ok: true, navigatedTo: 'http://localhost:3000/' });
+  expect(previous.scrollY).toBe(900);
+  expect(page.scrollY).toBe(250);
+});
+
+it('discards a capture cancelled mid-flight, restores scroll, and allows the next command', async () => {
+  const turn = new AbortController();
+  const capturing = Promise.withResolvers<void>();
+  const image = Promise.withResolvers<FakeImage>();
+  const guest = fakeGuest({
+    capture: () => { capturing.resolve(); return image.promise; },
+  });
+  const isolated = guest.executeJavaScriptInIsolatedWorld;
+  let restored = false;
+  guest.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+    if (!scripts[0]?.code.includes('onlookCaptureScroll')) return isolated(world, scripts);
+    if (scripts[0].code.includes('delete')) restored = true;
+    return true;
+  };
+  const result = captureGuest({ ...deps(guest, 1), setupScript: 'scrollTo(0, 900)', signal: turn.signal, withDeadline: passDeadline });
+  await capturing.promise;
+  turn.abort();
+  image.resolve(fakeImage('QUJD'));
+  expect(await result).toMatchObject({ ok: false, reason: 'the capture was cancelled' });
+  expect(restored).toBe(true);
+  expect(guest.attached).toBe(false);
+  expect((await evaluateInGuest({ ...deps(guest, 1), withDeadline: passDeadline }, '1 + 1')).ok).toBe(true);
+  expect((await captureGuest({ ...deps(guest, 1), withDeadline: passDeadline })).ok).toBe(true);
+});
 
 // No default for `webContentsId`: a default fires on an explicit `undefined` and hollows the unaddressable case.
 const deps = (guest: FakeGuest | undefined, webContentsId?: number) => ({
@@ -334,16 +708,20 @@ describe('a page that navigates while a script runs', () => {
 });
 
 /** A tab renderer that answers every step at once, moving the view to a camera the frame paints whole under. */
-function hostedBy(guest: FakeGuest, log: string[]): () => void {
+function hostedBy(guest: FakeGuest, log: string[], hidden = false): () => void {
   const tab = { width: 1200, height: 500 };
   const frame = { width: 1512, height: 982 };
-  const at = (zoom: number) => ({ tab, pane: { left: 0, top: 0 }, frame, rect: { left: 100, top: 80, width: frame.width * zoom, height: frame.height * zoom }, hidden: false });
+  const at = (zoom: number) => ({ tab, pane: { left: 0, top: 0 }, frame, rect: { left: 100, top: 80, width: frame.width * zoom, height: frame.height * zoom }, hidden });
   const replies = { check: { state: 'needs-move', geometry: at(0.9) }, move: { state: 'moved', geometry: at(0.6) }, restore: { state: 'restored' } };
   const listeners = new Set<(event: unknown, answer: unknown) => void>();
   const host = {
     id: 9_000 + log.length,
     mainFrame: {},
     isDestroyed: () => false,
+    capturePage: async () => {
+      log.push('warm');
+      return fakeImage('');
+    },
     ipc: {
       on: (_channel: string, listener: (event: unknown, answer: unknown) => void) => listeners.add(listener),
       removeListener: (_channel: string, listener: (event: unknown, answer: unknown) => void) => listeners.delete(listener),
@@ -363,7 +741,95 @@ function hostedBy(guest: FakeGuest, log: string[]): () => void {
   return () => seatTabFreezer(undefined);
 }
 
+describe('a Frame whose tab view is reported hidden (ONL-3479)', () => {
+  const facts = (hiddenViewsDraw: boolean) => () => ({ minimized: true, tabShown: true, hiddenViewsDraw });
+
+  it('is refused as not drawing, naming the window state main reads, when main is not keeping hidden views drawn', async () => {
+    const log: string[] = [];
+    const guest = fakeGuest();
+    const unseat = hostedBy(guest, log, true);
+    seatTabDrawing(facts(false));
+    const revealed: RevealFacts = { viewMoved: false, revealMs: 0, geometry: null };
+    try {
+      const result = await captureGuest({ ...addressable(guest), revealed });
+      expect(!result.ok && result.reason.startsWith(NOT_DRAWING_PREFIX)).toBe(true);
+      expect(!result.ok && result.reason).toContain('minimized');
+      expect(revealed.notDrawing).toBe('minimized');
+      expect(log).not.toContain('move');
+    } finally {
+      unseat();
+      seatTabDrawing(undefined);
+    }
+  });
+
+  it('is moved, warmed and captured live when main launched with hidden views kept drawing', async () => {
+    const log: string[] = [];
+    const guest = fakeGuest();
+    const unseat = hostedBy(guest, log, true);
+    seatTabDrawing(facts(true));
+    try {
+      expect(await captureGuest(addressable(guest))).toEqual({ ok: true, pngBase64: 'iVBORw0KGgo=' });
+      expect(log).toContain('move');
+      expect(log).toContain('warm');
+    } finally {
+      unseat();
+      seatTabDrawing(undefined);
+    }
+  });
+
+  it('is refused as behind another tab even when main keeps hidden windows drawn, since a background tab never draws a move', async () => {
+    const log: string[] = [];
+    const guest = fakeGuest();
+    const unseat = hostedBy(guest, log, true);
+    seatTabDrawing(() => ({ minimized: false, tabShown: false, hiddenViewsDraw: true }));
+    try {
+      const result = await captureGuest(addressable(guest));
+      expect(!result.ok && result.reason).toContain('behind another tab');
+      expect(log).not.toContain('move');
+    } finally {
+      unseat();
+      seatTabDrawing(undefined);
+    }
+  });
+
+  it('gives a clip the not-drawing reason, and still the picture from the Frame’s last load', async () => {
+    const log: string[] = [];
+    const guest = fakeGuest({ isolated: async () => ({ width: 800, height: 600, ratio: 1, targets: [{ rect: { x: 0, y: 0, width: 10, height: 10 }, visible: true, inView: true }] }) });
+    const unseat = hostedBy(guest, log, true);
+    seatTabDrawing(() => ({ minimized: false, tabShown: false, hiddenViewsDraw: false }));
+    const tile = fakeImage('dGlsZQ==', false, { width: 144, height: 112 });
+    try {
+      const clip = await clipGuest({ ...addressable(guest), targets: [{ selector: '.card' }], remembered: () => tile as never });
+      expect(clip.ok).toBe(false);
+      expect(!clip.ok && clip.reason.startsWith(NOT_DRAWING_PREFIX)).toBe(true);
+      expect(!clip.ok && clip.reason).toContain('behind another tab');
+      expect(!clip.ok && clip.remembered).toEqual(Buffer.from('dGlsZQ==', 'base64'));
+    } finally {
+      unseat();
+      seatTabDrawing(undefined);
+    }
+  });
+});
+
 describe('a capture that moves the view', () => {
+  it('captures the settled size when an off-screen frame resizes while its view is being revealed', async () => {
+    const log: string[] = [];
+    const phone = { width: 390, height: 844, ratio: 1 };
+    const guest = fakeGuest({
+      isolated: async () => log.includes('move') ? phone : { width: 800, height: 600, ratio: 1 },
+      capture: async () => fakeImage('iVBORw0KGgo=', false, phone),
+    });
+    const unseat = hostedBy(guest, log);
+    try {
+      expect(await captureGuest(addressable(guest))).toEqual({ ok: true, pngBase64: 'iVBORw0KGgo=' });
+      expect(guest.captureRects.at(-1)).toEqual({ x: 0, y: 0, width: 390, height: 844 });
+      expect(log.filter(step => step === 'restore')).toHaveLength(2);
+      expect(log.filter(step => step === 'unfreeze')).toHaveLength(2);
+    } finally {
+      unseat();
+    }
+  });
+
   it('reads the page before the freeze and after it lifts, so only the shot runs under the moved view (ONL-3031)', async () => {
     const log: string[] = [];
     const guest = fakeGuest({
@@ -595,12 +1061,57 @@ describe('capture', () => {
     });
   }
 
-  it('refuses a viewport changing during capture instead of comparing with a stale size', async () => {
+  it('refuses a viewport that keeps changing after one retry instead of comparing with a stale size', async () => {
     let reads = 0;
-    const guest = fakeGuest({ isolated: async () => ({ width: ++reads === 1 ? 800 : 900, height: 600, ratio: 1 }) });
+    const guest = fakeGuest({ isolated: async () => ({ width: ++reads % 2 === 1 ? 800 : 900, height: 600, ratio: 1 }) });
     const result = await captureGuest(addressable(guest));
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toContain('FRAME_VIEWPORT_CHANGED');
+    expect(guest.captureRects).toHaveLength(2);
+    expect(guest.isolatedReads).toBe(4);
+  });
+
+  it('discards the old-size image and returns only the complete image from the settled viewport', async () => {
+    let reads = 0;
+    const oldImage = fakeImage('b2xk', false, { width: 800, height: 600 });
+    const settledImage = fakeImage('bmV3', false, { width: 390, height: 844 });
+    const guest = fakeGuest({
+      isolated: async () => ++reads === 1 ? { width: 800, height: 600, ratio: 1 } : { width: 390, height: 844, ratio: 1 },
+      capture: async () => reads === 1 ? oldImage : settledImage,
+    });
+    expect(await captureGuest(addressable(guest))).toEqual({ ok: true, pngBase64: 'bmV3' });
+    expect(oldImage.pngReads).toBe(0);
+    expect(settledImage.pngReads).toBe(1);
+    expect(guest.captureRects).toEqual([
+      { x: 0, y: 0, width: 800, height: 600 },
+      { x: 0, y: 0, width: 390, height: 844 },
+    ]);
+  });
+
+  it('still refuses a partial image after the resize settles', async () => {
+    let reads = 0;
+    const partial = fakeImage('b2xk', false, { width: 800, height: 600 });
+    const guest = fakeGuest({
+      isolated: async () => ({ width: ++reads === 1 ? 800 : 900, height: 600, ratio: 1 }),
+      capture: async () => partial,
+    });
+    const result = await captureGuest(addressable(guest));
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain('FRAME_NOT_VISIBLE');
+    expect(guest.captureRects).toHaveLength(2);
+    expect(partial.pngReads).toBe(0);
+  });
+
+  it('captures at the new display scale after it settles', async () => {
+    let reads = 0;
+    const image = fakeImage('bmV3', false, { width: 1600, height: 1200 });
+    const guest = fakeGuest({
+      isolated: async () => ({ width: 800, height: 600, ratio: ++reads === 1 ? 1 : 2 }),
+      capture: async () => image,
+    });
+    expect(await captureGuest(addressable(guest))).toEqual({ ok: true, pngBase64: 'bmV3' });
+    expect(image.pngReads).toBe(1);
+    expect(guest.captureRects).toHaveLength(2);
   });
 
   it('never returns an image of a page that navigated away during capture', async () => {
@@ -613,6 +1124,7 @@ describe('capture', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toContain('FRAME_PAGE_CHANGED');
     expect(image.pngReads).toBe(0);
+    expect(guest.captureRects).toHaveLength(1);
   });
 
   for (const ratio of [1.25, 1.5, 2]) {
@@ -641,12 +1153,13 @@ describe('capture', () => {
     expect(guest.captureRects).toEqual([{ x: 0, y: 0, width: 800, height: 600 }]);
   });
 
-  it('refuses a device-scale change during capture', async () => {
+  it('refuses a device scale that keeps changing after one retry', async () => {
     let reads = 0;
-    const guest = fakeGuest({ isolated: async () => ({ width: 800, height: 600, ratio: ++reads === 1 ? 1 : 2 }) });
+    const guest = fakeGuest({ isolated: async () => ({ width: 800, height: 600, ratio: ++reads % 2 === 1 ? 1 : 2 }) });
     const result = await captureGuest(addressable(guest));
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toContain('FRAME_VIEWPORT_CHANGED');
+    expect(guest.captureRects).toHaveLength(2);
   });
 });
 

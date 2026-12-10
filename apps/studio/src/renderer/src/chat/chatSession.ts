@@ -13,6 +13,7 @@ import type { ChatSubmitRequest } from './submitRegistry.js';
 import type { AttachmentsHandle } from './useAttachments.js';
 import type { PromptRecallHandle } from './usePromptRecall.js';
 import type { SkillComposerHandle } from './useSkillComposer.js';
+import type { ComposerSource } from './ComposerValue.js';
 
 /** One prompt at a time, from any surface: `sending` from the submit until main's answer (ONL-2455). */
 type SendPhase = 'idle' | 'sending';
@@ -60,6 +61,9 @@ export interface SwitchSurfaces {
   workspacePath: string | undefined;
   openSetup: (harness: HarnessId) => void;
   refused: () => void;
+  /** The person's own folder, shown in place, where only Claude runs (ONL-3462). */
+  onlyClaudeHere?: boolean;
+  refusedHere?: () => void;
 }
 
 /** The chat as the refill finds it. */
@@ -109,6 +113,7 @@ export interface SendSurfaces {
 }
 
 export interface ChatSession {
+  composer: ComposerSource & { readonly current: string };
   /** A surface outside chat asked the composer to hold some text. */
   ask: (request: ComposerRequest, focus: () => void) => void;
   edit: (value: string, surfaces: EditSurfaces) => void;
@@ -158,7 +163,7 @@ export interface ChatSession {
 }
 
 /** Owns the chat's composer and what is in flight on it. `commit` receives every changed state, and nothing when a write changes nothing. */
-export function createChatSession(commit: (state: ChatSessionState) => void): ChatSession {
+export function createChatSession(commit: (state: ChatSessionState, textOnly: boolean) => void): ChatSession {
   let state = INITIAL_CHAT_SESSION;
   /** Moves on every write that makes the text someone's own, so a late answer can tell it was overtaken. */
   let revision = 0;
@@ -174,12 +179,24 @@ export function createChatSession(commit: (state: ChatSessionState) => void): Ch
   let switchingDraft: ManualComposerDraft | undefined;
   /** The draft read in force; a landing or a release moves it, and an answer from an older one stops there. */
   let restoreRun = 0;
+  const textListeners = new Set<() => void>();
+  const composer: ChatSession['composer'] = {
+    getSnapshot: () => state.composerValue,
+    get current() { return state.composerValue; },
+    subscribe: (listener) => {
+      textListeners.add(listener);
+      return () => { textListeners.delete(listener); };
+    },
+  };
 
   const set = (patch: Partial<ChatSessionState>): void => {
     const keys = Object.keys(patch) as (keyof ChatSessionState)[];
     if (keys.every((key) => Object.is(state[key], patch[key]))) return;
+    const textChanged = patch.composerValue !== undefined && patch.composerValue !== state.composerValue;
+    const textOnly = keys.every((key) => key === 'composerValue' || Object.is(state[key], patch[key]));
     state = { ...state, ...patch };
-    commit(state);
+    commit(state, textOnly);
+    if (textChanged) for (const listener of textListeners) listener();
   };
 
   const write = (value: string): void => {
@@ -202,6 +219,7 @@ export function createChatSession(commit: (state: ChatSessionState) => void): Ch
   };
 
   return {
+    composer,
     ask: (request, focus) => {
       // Focus precedes the value, as in the draft restore: the caret lands at the end only when the editable already holds focus.
       focus();
@@ -273,6 +291,10 @@ export function createChatSession(commit: (state: ChatSessionState) => void): Ch
     submit: (run) => switching !== undefined ? Promise.resolve({ outcome: 'in-flight' }) : run(inFlight),
     switchTo: (harness, ready, failed, manual, surfaces) => {
       if (switching !== undefined || surfaces.facts.current.busy) return;
+      if (surfaces.onlyClaudeHere === true && harness !== 'claude') {
+        surfaces.refusedHere?.();
+        return;
+      }
       if (!ready) {
         surfaces.openSetup(harness);
         return;

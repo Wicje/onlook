@@ -2,6 +2,16 @@ import { composeTabs, type TabPieces, type TabSeams } from './compose.js';
 import { TabHost } from './host.js';
 import type { PresentationMachine, PresentationRefusal } from './presentation-machine.js';
 import { TabWindow } from './window.js';
+import { IPC_SEND } from '@studio/events';
+import type { WebContents } from 'electron';
+import { frameOwnerFor } from './frame-owner.js';
+
+export function reportPresented(contents: { ipc: { emit(channel: string, ...args: unknown[]): unknown } }): void {
+  const event = fromMainFrame(contents);
+  const owner = frameOwnerFor(contents as WebContents);
+  owner.loaded();
+  contents.ipc.emit(IPC_SEND.tabPresented, event, owner.request());
+}
 
 /** The event a view's own main frame sends, as the door's view guard reads it. */
 export function fromMainFrame<T extends object>(contents: T): { sender: T; senderFrame: object } {
@@ -32,15 +42,16 @@ const SEATS: Record<string, readonly [Piece, string?]> = {
   sourceForActive: ['book'], createFromFor: ['book'], nextTabId: ['book'], persistWindows: ['book', 'persist'],
   window: ['window'], chrome: ['window'], body: ['window', 'bodyBounds'], isQuitting: ['window'], raiseChrome: ['window'], attach: ['window'],
   layout: ['window'], expand: ['window'], pushSlots: ['window'],
-  cooling: ['views'], spare: ['views'], newView: ['views'], destroyView: ['views'], observeHealth: ['views'], reload: ['views'],
+  cooling: ['views'], spare: ['views'], newView: ['views'], destroyView: ['views'], observeHealth: ['views'], adopt: ['views'], reload: ['views'],
   resume: ['views'], cool: ['views'], teardown: ['views'], everyRenderer: ['views'], takeSpare: ['views'], scheduleSpare: ['views'],
-  slots: ['presentation'], cover: ['presentation', 'coverRig'], presenting: ['presentation', 'deadlineTimer'], present: ['presentation'],
-  reveal: ['presentation'], revealWhenPainted: ['presentation'], showLoading: ['presentation'], warm: ['presentation'], forgetWarm: ['presentation'],
+  slots: ['presentation'], cover: ['presentation', 'presentationWait'], presenting: ['presentation', 'deadlineTimer'], present: ['presentation'],
+  reveal: ['presentation'], revealWhenPainted: ['presentation'], warm: ['presentation'], forgetWarm: ['presentation'],
   assign: ['presentation'], assignmentFrom: ['presentation'], publishVisibleSlots: ['presentation'], isTabShown: ['presentation'],
   handleSlots: ['presentation'], warmRestored: ['presentation'], freezeTab: ['presentation'], rekey: ['presentation'], holdBack: ['presentation'],
+  slotsPhase: ['presentation'], chromeForSelection: ['presentation'],
   dropCover: ['presentation'], viewDiscarded: ['presentation'], requestFirstPaint: ['presentation'], endWatch: ['presentation'],
   pushOnScreen: ['presence'], noteActiveProjectShown: ['presence'], onScreenFrom: ['presence'], presenceFor: ['presence'],
-  activation: ['activation'], wakingId: ['activation'], activate: ['activation'],
+  activation: ['activation'], wakingId: ['activation', 'wakingTabId'], activate: ['activation'],
   isCreatingDraft: ['opens'], draftRequestFor: ['opens'], createInTab: ['opens'], duplicateInTab: ['opens'], startCreate: ['opens'],
   retryCreate: ['opens'], dismissCreate: ['opens'], setDraftCreating: ['opens'], beginDraftCreation: ['opens'], reserveProjectOpen: ['opens'],
   releaseProjectOpen: ['opens'], newDraft: ['opens'], takeDraftRequest: ['opens'], isAtProjectLimit: ['opens'], noteWorkspace: ['opens'],
@@ -61,7 +72,7 @@ const SEATS: Record<string, readonly [Piece, string?]> = {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the suites reach private state by name, as they did on the single class.
 export function seatedTabs(seats: Record<string, unknown> = {}): any {
   const seams: TabSeams = {
-    window: (events) => Object.assign(Object.create(TabWindow.prototype) as TabWindow, { events }),
+    window: (events) => Object.assign(Object.create(TabWindow.prototype) as TabWindow, { events, tabRecovery: 'none' }),
     saved: undefined,
     confirmClose: async () => true,
     retire: () => undefined,

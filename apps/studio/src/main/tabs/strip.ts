@@ -3,6 +3,7 @@ import {
   IPC_EMIT,
   MAX_PROJECT_TABS,
   selectedWorkspaceFor,
+  type ChromeSlotsPush,
   type TabPreview,
   type TabStatus,
   type TabSummary,
@@ -27,9 +28,12 @@ import { visibleWorktree } from './visible.js';
 
 /** The facts about the strip that live with other pieces. */
 export interface TabStripFacts {
+  chrome(): ChromeSlotsPush | undefined;
   isCreatingDraft(): boolean;
   reservedOpenCount(): number;
   canReopen(): boolean;
+  canGoBack(): boolean;
+  canGoForward(): boolean;
 }
 
 /** What the strip shows: one chip per Tab, what each says, and the telling of every renderer when any of it moves. */
@@ -37,6 +41,8 @@ export class TabStrip {
   private readonly book: TabBook;
   private readonly views: TabViewPool;
   private readonly facts: TabStripFacts;
+  /** Kept apart from each Tab's own flag: either agent finishing must not still the other's spinner. */
+  private readonly outsideWorking = new Set<string>();
 
   constructor(book: TabBook, views: TabViewPool, facts: TabStripFacts) {
     this.book = book;
@@ -49,21 +55,29 @@ export class TabStrip {
       const tab = this.book.tabById(id);
       if (!tab) return [];
       const summary: TabSummary = { id: tab.id, name: tabName(tab), purpose: this.book.purposeOf(tab) };
-      if (tab.isWorking) summary.isWorking = true;
+      if (tab.isWorking || (tab.workspacePath !== undefined && this.outsideWorking.has(canonicalPath(tab.workspacePath)))) summary.isWorking = true;
       if (tab.status !== undefined) summary.status = tab.status;
       if (tab.health !== undefined) summary.health = tab.health;
+      if (tab.lifecycle?.recovery !== undefined) summary.recovery = tab.lifecycle.recovery;
       if (tab.workspacePath !== undefined) summary.workspacePath = tab.workspacePath;
       return [summary];
     });
     const selectedId = this.book.selectedId;
     const active = selectedId === undefined ? undefined : this.book.tabById(selectedId);
     const isCreatingDraft = this.facts.isCreatingDraft();
+    const chrome = this.facts.chrome();
+    const isHome = active === undefined || this.book.purposeOf(active) === 'projects';
+    const underLimit = tabs.filter((tab) => tab.purpose === 'project').length + this.facts.reservedOpenCount() < MAX_PROJECT_TABS;
     const base = {
       tabs,
-      canCreate: !isCreatingDraft && this.book.sourceForActive() !== undefined && tabs.filter((tab) => tab.purpose === 'project').length + this.facts.reservedOpenCount() < MAX_PROJECT_TABS,
+      // On Projects the `+` offers New Blank Draft alone; `sourceForActive()` reaches the registry off disk, so it goes last (ONL-3410).
+      canCreate: this.book.hasReachedProduct() && !isCreatingDraft && underLimit && (isHome || this.book.sourceForActive() !== undefined),
       isCreatingDraft,
-      isHome: active === undefined || this.book.purposeOf(active) === 'projects',
+      isHome,
+      ...(chrome !== undefined && chrome.tabId === selectedId ? { chrome } : {}),
       ...(this.facts.canReopen() ? { canReopen: true as const } : {}),
+      ...(this.facts.canGoBack() ? { canGoBack: true as const } : {}),
+      ...(this.facts.canGoForward() ? { canGoForward: true as const } : {}),
     };
     return selectedId === undefined ? base : { ...base, activeId: selectedId };
   }
@@ -114,6 +128,14 @@ export class TabStrip {
       changed = true;
     }
     if (changed) this.broadcast();
+  }
+
+  noteOutsideWorking(cwd: string, isWorking: boolean): void {
+    const key = canonicalPath(cwd);
+    if (this.outsideWorking.has(key) === isWorking) return;
+    if (isWorking) this.outsideWorking.add(key);
+    else this.outsideWorking.delete(key);
+    this.broadcast();
   }
 
   noteStatus(cwd: string, status: TabStatus | undefined): void {

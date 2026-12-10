@@ -17,13 +17,23 @@ export interface PickFolderResult {
 
 export interface FrameIdleRequest {
   webContentsId: number;
+  requestId?: number;
   idle: boolean;
   moving?: boolean;
+  pictureRevision?: number;
+  /** False when no part of the Frame is on screen, which is the only way it pauses without a picture (ONL-3396). */
+  seen?: boolean;
 }
 
 export interface FrameIdleResult {
   paused: boolean;
+  pictureRevision?: number;
   thumbnail?: string;
+}
+
+export interface FrameIdleChanged extends FrameIdleResult {
+  webContentsId: number;
+  requestId: number;
 }
 
 /** Plumbing a Frame's webview mounts on before main hands it the page, never an address a Frame shows (ONL-2987). */

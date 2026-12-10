@@ -2,18 +2,20 @@ import { HStack, Stack } from '@astryxdesign/core/Layout';
 import { Icon, type IconType } from '@astryxdesign/core/Icon';
 import { Tooltip } from '@astryxdesign/core/Tooltip';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { ChromeSlots, TabPreview, TabStatus, WindowControlsEdge } from '@studio/events';
+import type { ChromeSlots, InteractionSurface, TabPreview, TabStatus, WindowControlsEdge } from '@studio/events';
 import { GitStatusPill, type GitDropdownOption } from '@studio/git-ui';
 import { pillStateOf } from '@studio/git-ui/derive';
 
 import {
+  NavBackIcon,
+  NavForwardIcon,
   ProjectsIcon,
   RailLeftClosedIcon,
   RailLeftOpenIcon,
   RailRightClosedIcon,
   RailRightOpenIcon,
 } from '../icons/glyphs.js';
-import { GIT_PILL_GLYPHS, GIT_STATUS_STRINGS, leadingFor } from '../git-status/presentation.js';
+import { GIT_PILL_GLYPHS, GIT_PR_FAILURE_STRINGS, GIT_STATUS_STRINGS, leadingFor } from '../git-status/presentation.js';
 import { drawsPill, isPressable, tooltipFor } from '../git-status/press.js';
 import { t } from '@studio/i18n';
 import { REGION } from '../layout.js';
@@ -104,15 +106,21 @@ export interface TopBarProps {
   onToggleRail: (side: 'left' | 'right') => void;
   onGitAction: () => void;
   onGitPick: (option: GitDropdownOption) => void;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onBack?: () => void;
+  onForward?: () => void;
 }
 
 export function BandIconButton({
-  icon, label, testId, isInert = false, isSelected = false, swapsView = false, status, onPress,
+  icon, label, testId, surface, isInert = false, dimsWhenInert = false, isSelected = false, swapsView = false, status, onPress,
 }: {
   icon: IconType;
   label: string;
   testId: string;
+  surface?: InteractionSurface;
   isInert?: boolean;
+  dimsWhenInert?: boolean;
   isSelected?: boolean;
   swapsView?: boolean;
   status?: TabStatus;
@@ -130,6 +138,7 @@ export function BandIconButton({
       aria-disabled={isInert ? true : undefined}
       aria-pressed={isSelected ? true : undefined}
       data-testid={testId}
+      data-perf-surface={surface}
       onClick={isInert ? undefined : () => {
         // No pointer-leave follows a view swap, so the tooltip's hide never fires and the claim is never released.
         if (swapsView) {
@@ -163,7 +172,7 @@ export function BandIconButton({
         background: isLit || isSelected ? 'var(--color-overlay-pressed)' : 'transparent',
       }}
     >
-      <Icon icon={icon} size="md" color={isSelected || isLit ? 'primary' : isInert ? 'tertiary' : 'secondary'} />
+      <Icon icon={icon} size="md" color={isSelected || isLit ? 'primary' : isInert ? (dimsWhenInert ? 'disabled' : 'tertiary') : 'secondary'} />
       {status === undefined ? null : (
         <Stack style={{ position: 'absolute', top: 0, insetInlineEnd: 0 }}>
           <StatusDot testId={`${testId}-status`} gap={0} status={status} />
@@ -212,6 +221,7 @@ function RailToggle({
       label={t(key)}
       testId={`topbar-rail-${side}`}
       isInert={isInert}
+      dimsWhenInert
       {...(status === undefined ? {} : { status })}
       onPress={onPress}
     />
@@ -236,12 +246,13 @@ function ProjectedGitPill({
   if (!drawsPill(git.row)) return null;
   const leading = leadingFor(state.id);
   const glyphs = leading ? { ...GIT_PILL_GLYPHS, leading } : GIT_PILL_GLYPHS;
-  const pressable = isPressable(state, git.canSubmit);
+  const pressable = isPressable(state, git.canSubmit, git.row?.measurement.connectViaBrowser);
   return (
     <Stack onMouseEnter={hover.onMouseEnter} onMouseLeave={hover.onMouseLeave} style={{ flex: '0 0 auto' }}>
       <GitStatusPill
         state={state}
         strings={GIT_STATUS_STRINGS}
+        failure={git.failure === undefined ? undefined : GIT_PR_FAILURE_STRINGS[git.failure]}
         glyphs={glyphs}
         tooltip={tooltip}
         onTooltipOpenChange={hover.onOpenChange}
@@ -300,7 +311,7 @@ function WindowEnd({ appMenu, hasRule }: { appMenu: ReactNode; hasRule: boolean 
 
 export function TopBarView({
   tabs, activeTabId, onSelectTab, onCloseTab, onNewTab, onNewDraft, canReopen = false, onReopenTab, onRenameTab, onReloadTab, onPreviewTab,
-  onReorderTab, canCreate, isHome, isCreatingDraft = false, isWindowFocused = true, isChordHintHeld = false, windowControls = 'leading', slots, onFolder, onToggleRail, onGitAction, onGitPick, update,
+  onReorderTab, canCreate, isHome, isCreatingDraft = false, isWindowFocused = true, isChordHintHeld = false, canGoBack = false, canGoForward = false, onBack = () => {}, onForward = () => {}, windowControls = 'leading', slots, onFolder, onToggleRail, onGitAction, onGitPick, update,
   appMenu = null,
 }: TopBarProps & { update: ReactNode; appMenu?: ReactNode }): React.JSX.Element {
   const [isTabDragging, setIsTabDragging] = useState(false);
@@ -327,6 +338,7 @@ export function TopBarView({
         paddingInlineStart: BAND_INSET, paddingInlineEnd: windowControls === 'trailing' ? 0 : BAND_END_INSET, gap: BAND_GAP, boxSizing: 'border-box',
       }}
       data-testid="topbar"
+      data-perf-surface="top-bar"
     >
         {/* Quieted mid-drag: each control claims a chrome-view resize on pointer-enter, and crossing them made the drag stutter (ONL-2364). `-webkit-app-region` is unaffected. */}
         <HStack align="center" style={{ gap: CLUSTER_GAP, flex: '0 0 auto', pointerEvents: isTabDragging ? 'none' : undefined }}>
@@ -338,6 +350,7 @@ export function TopBarView({
               icon={ProjectsIcon}
               label={t('topbar.folder')}
               testId="topbar-folder"
+              surface="projects-nav"
               swapsView
               isInert={isHome || !slots.showFolder}
               isSelected={isHome}
@@ -345,6 +358,8 @@ export function TopBarView({
             />
             {/* Always mounted, inert until the tab reports its rails, so a reload never shifts the band (ONL-2744). */}
             <RailToggle side="left" isHidden={slots.rails?.left ?? false} isInert={isHome || slots.rails === undefined} onPress={() => onToggleRail('left')} />
+            <BandIconButton icon={NavBackIcon} label={t('topbar.back')} testId="topbar-back" isInert={!canGoBack} dimsWhenInert swapsView onPress={onBack} />
+            <BandIconButton icon={NavForwardIcon} label={t('topbar.forward')} testId="topbar-forward" isInert={!canGoForward} dimsWhenInert swapsView onPress={onForward} />
           </HStack>}
           {/* A window fact, not the active tab's, so not a slot (ONL-1935). */}
           {update}
@@ -354,6 +369,7 @@ export function TopBarView({
           style={{ height: '100%', minWidth: 0, flex: '0 1 auto' }}
         >
           <TabStrip
+            isWindowFocused={isWindowFocused}
             tabs={tabs}
             activeTabId={activeTabId}
             onSelect={onSelectTab}
@@ -378,7 +394,7 @@ export function TopBarView({
         <Stack aria-hidden="true" style={{ flex: '1 0 0', minWidth: 0, marginInline: -BAND_GAP }} />
 
       <HStack align="center" style={{ flex: '0 0 auto', gap: BAND_GAP, pointerEvents: isTabDragging ? 'none' : undefined }}>
-        {slots.showFolder === undefined ? null : <RailToggle
+        {slots.showFolder === undefined || slots.rails?.hasRight === false ? null : <RailToggle
           side="right"
           isHidden={slots.rails?.right ?? false}
           isInert={isHome || slots.rails === undefined}

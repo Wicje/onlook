@@ -1,5 +1,5 @@
 import type { ElementEvidence } from './elements.js';
-import type { HarnessId } from './models.js';
+import type { HarnessId, ModelSelection } from './models.js';
 import type { PenVerdict } from './pen.js';
 
 export type ToolKind =
@@ -233,7 +233,7 @@ export type StudioEvent =
   | (EventBase & {
       type: 'session.started';
       cwd: string;
-      model?: string;
+      modelSelection?: ModelSelection;
       /** Absent means Claude: the Agent SDK withholds `system:init` until the first prompt. */
       harnessId?: HarnessId;
       sdkSessionId?: string;
@@ -249,7 +249,7 @@ export type StudioEvent =
       skills?: import('./attachments.js').AgentSkill[];
       skillsUnavailable?: boolean;
       models?: ModelChoice[];
-      model?: string;
+      modelSelection?: ModelSelection;
       /** `null` clears the override; `undefined` leaves it unchanged. */
       effort?: EffortLevel | null;
       /** What the backend is enforcing now — not what a CLI reports it defaulted to (ONL-2190). */
@@ -285,6 +285,8 @@ export type StudioEvent =
   | (EventBase & { type: 'session.retrying' } & ProviderRetry)
 
   | (EventBase & { type: 'turn.started'; turnId: string })
+  | (EventBase & { type: 'turn.files'; turnId: string; observation: TurnFileObservation })
+  | (EventBase & { type: 'turn.status'; turnId: string; status: 'requesting' | 'compacting' | null })
   | (EventBase & {
       type: 'turn.ended';
       turnId: string;
@@ -326,7 +328,7 @@ export type StudioEvent =
       parentToolUseId?: string;
     })
   | (EventBase & { type: 'text.delta'; blockId: string; delta: string })
-  | (EventBase & { type: 'text.end'; blockId: string; text: string })
+  | (EventBase & { type: 'text.end'; blockId: string; text: string; untilTurnEnd?: true })
 
   | (EventBase & {
       type: 'thinking.start';
@@ -390,6 +392,7 @@ export type StudioEvent =
       description?: string;
       decisionReason?: string;
       blockedPath?: string;
+      deletePaths?: string[];
       input?: unknown;
       options: PermissionOption[];
       /** Present only for `AskUserQuestion`; the UI keys the picker on it. */
@@ -416,7 +419,7 @@ export interface PermissionOption {
 }
 
 /** The git actions the Claude backend's hook always asks about, whatever mode it runs in (ONL-2190). */
-export type DestructiveClass = 'force_push' | 'branch_delete' | 'hard_reset';
+export type DestructiveClass = 'force_push' | 'branch_delete' | 'hard_reset' | 'discard_or_switch';
 
 /** Only modes a backend enforces, so the composer can offer what it shows (ONL-2190). */
 export type PermissionMode =
@@ -656,6 +659,8 @@ export interface AgentWorkingFramesEvent {
   waitingOn?: string;
 }
 
+export type TurnFileObservation = { phase: 'ready'; files: ToolFileChange[] };
+
 export interface ToolFileChange {
   path: string;
   operation: 'create' | 'edit' | 'delete';
@@ -698,6 +703,7 @@ export interface ToolCallView {
     title?: string;
     description?: string;
     decisionReason?: string;
+    deletePaths?: string[];
     options: PermissionOption[];
     questions?: Question[];
     destructiveClass?: DestructiveClass;
@@ -767,7 +773,7 @@ export interface SessionState {
   unknownEventTypes?: string[];
   cwd?: string;
   harnessId?: HarnessId;
-  model?: string;
+  modelSelection: ModelSelection;
   permissionMode?: PermissionMode;
   /** What the composer may offer; empty until a backend publishes its set (ONL-2190). */
   permissionModes: PermissionMode[];
@@ -782,6 +788,7 @@ export interface SessionState {
   /** Anchor for the whole-turn elapsed readout; per-block `startedAt` resets at every `text.start`. */
   turnStartedAt?: number;
   latestTurnId?: string;
+  turnProgress?: { turnId: string; phase: 'pending' | 'compacting' | 'responding' };
   /** Host-owned, like `isStreaming`: when the agent began holding a question, and the wait banked so far (ONL-2295). */
   questionParkedSince?: number;
   turnWaitedMs?: number;

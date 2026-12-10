@@ -1,6 +1,7 @@
 // A compromised renderer is not bound by the type: every value is re-checked and dropped silently (an explained rejection helps the probe), and properties are picked field by field, since a spread lets a smuggled path cross the `events.ts` guardrail.
 
 import { handle, on } from '../ipc/bridge.js';
+import { gpuTelemetry } from './gpu.js';
 import { registerTelemetryRequestGuard } from './renderer-requests.js';
 import {
   ARTIFACT_EXPORT_BATCH_OUTCOMES,
@@ -38,7 +39,6 @@ import {
   CHAT_TYPING_COUNTS,
   INTERACTION_INPUTS,
   INTERACTION_SURFACES,
-  SCRIPT_CATEGORIES,
   SLOW_INTERACTION_COUNTS,
   type CanvasPanSummary,
   type ChatTypingSummary,
@@ -63,6 +63,7 @@ import {
   scrubMessage,
   ACTIVATION_DEAD_ENDS,
   ACTIVATION_ERROR_CLASSES,
+  PREVIEW_COVERS,
   ACTIVATION_SURFACES,
   ATTACHMENT_REJECT_REASONS,
   ATTACHMENT_SIZE_BUCKETS,
@@ -72,10 +73,16 @@ import {
   CANVAS_PAGE_SWITCH_METHODS,
   CANVAS_RESIZE_METHODS,
   CONNECTOR_ACTIONS,
+  AGENT_SETUP_CARD_OUTCOMES,
   DISCOVER_CTA_OUTCOMES,
+  OUTSIDE_AGENT_CLIENT_KINDS,
+  OUTSIDE_AGENT_SETUP_ENTRY_POINTS,
+  OUTSIDE_AGENT_SETUP_ERRORS,
+  OUTSIDE_AGENT_SETUP_STEPS,
   FRAME_SCROLL_METHODS,
   GIT_PILL_NO_ACTION_REASONS,
   GIT_PILL_OUTCOMES,
+  GIT_PR_FAILURES,
   IMAGE_REFUSAL_REASONS,
   INLINE_CHAT_ANCHORS,
   INLINE_DISMISS_METHODS,
@@ -99,7 +106,12 @@ import {
   type CanvasImageArrivalMethod,
   type CanvasPageSwitchMethod,
   type CanvasResizeMethod,
+  type AgentSetupCardOutcome,
   type DiscoverCtaOutcome,
+  type OutsideAgentClientKind,
+  type OutsideAgentSetupEntryPoint,
+  type OutsideAgentSetupError,
+  type OutsideAgentSetupStep,
   type HarnessId,
   type ImageRefusalReason,
   type InlineChatAnchor,
@@ -192,14 +204,14 @@ function typingSummary(properties: unknown): ChatTypingSummary | undefined {
 
 function slowInteraction(properties: unknown): SlowInteraction | undefined {
   if (!isRecord(properties)) return undefined;
-  const { surface, input, top_script, agent_busy, other_tab_agent_busy, replay_recording } = properties;
-  if (!oneOf(INTERACTION_SURFACES, surface) || !oneOf(INTERACTION_INPUTS, input) || !oneOf(SCRIPT_CATEGORIES, top_script)) {
+  const { surface, input, agent_busy, other_tab_agent_busy, replay_recording } = properties;
+  if (!oneOf(INTERACTION_SURFACES, surface) || !oneOf(INTERACTION_INPUTS, input)) {
     return undefined;
   }
   if (typeof agent_busy !== 'boolean' || typeof other_tab_agent_busy !== 'boolean' || typeof replay_recording !== 'boolean') return undefined;
   const counts = pickCounts(properties, SLOW_INTERACTION_COUNTS);
   if (counts === undefined) return undefined;
-  return { ...counts, surface, input, top_script, agent_busy, other_tab_agent_busy, replay_recording };
+  return { ...counts, surface, input, agent_busy, other_tab_agent_busy, replay_recording };
 }
 
 function panSummary(properties: unknown): CanvasPanSummary | undefined {
@@ -225,7 +237,10 @@ export function receiveRendererTelemetry(payload: RendererTelemetryEvent, render
       if (renderer === undefined || !isRecord(props) || !oneOf(ACTIVATION_SURFACES, props.surface)) return;
       const deadEnd = props.dead_end;
       if (deadEnd !== undefined && (!isRecord(deadEnd) || !oneOf(ACTIVATION_DEAD_ENDS, deadEnd.state) || !oneOf(ACTIVATION_ERROR_CLASSES, deadEnd.error_class) || props.surface !== 'error_state')) return;
-      recordActivationSurface(renderer, { surface: props.surface, ...(deadEnd === undefined ? {} : { dead_end: { state: deadEnd.state, error_class: deadEnd.error_class } }) });
+      if (deadEnd?.cover !== undefined && !oneOf(PREVIEW_COVERS, deadEnd.cover)) return;
+      if (deadEnd?.harness !== undefined && !oneOf(HARNESS_IDS, deadEnd.harness)) return;
+      if (deadEnd?.server_port !== undefined && (typeof deadEnd.server_port !== 'number' || !Number.isInteger(deadEnd.server_port) || deadEnd.server_port < 1 || deadEnd.server_port > 65535)) return;
+      recordActivationSurface(renderer, { surface: props.surface, ...(deadEnd === undefined ? {} : { dead_end: { state: deadEnd.state, error_class: deadEnd.error_class, ...(deadEnd.cover === undefined ? {} : { cover: deadEnd.cover }), ...(deadEnd.server_port === undefined ? {} : { server_port: deadEnd.server_port }), ...(deadEnd.harness === undefined ? {} : { harness: deadEnd.harness }) } }) });
       return;
     }
     case 'cloud_update_required_shown':
@@ -685,7 +700,9 @@ export function receiveRendererTelemetry(payload: RendererTelemetryEvent, render
       if (workspaceProperties === undefined || from_state === undefined || to_state === undefined) return;
       if (!oneOf(GIT_PILL_OUTCOMES, outcome)) return;
       if (typeof duration_ms !== 'number' || !Number.isFinite(duration_ms) || duration_ms < 0) return;
-      capture('git_pill_outcome', { ...workspaceProperties, from_state, to_state, outcome, duration_ms });
+      const failure_class = payload.properties.failure_class;
+      if (failure_class !== undefined && !oneOf(GIT_PR_FAILURES, failure_class)) return;
+      capture('git_pill_outcome', { ...workspaceProperties, from_state, to_state, outcome, duration_ms, ...(failure_class === undefined ? {} : { failure_class }) });
       const export_type = EXPORT_TYPES[from_state];
       if (outcome === 'advanced' && export_type !== undefined) {
         capture('code_exported', { ...workspaceProperties, export_type, duration_ms });
@@ -791,6 +808,31 @@ export function receiveRendererTelemetry(payload: RendererTelemetryEvent, render
       capture('discover_cta_resolved', { outcome: outcome as DiscoverCtaOutcome });
       return;
     }
+    case 'agent_setup_card_shown': {
+      capture('agent_setup_card_shown', {});
+      return;
+    }
+    case 'agent_setup_card_resolved': {
+      if (!isRecord(payload.properties)) return;
+      const { outcome } = payload.properties;
+      if (!(AGENT_SETUP_CARD_OUTCOMES as readonly unknown[]).includes(outcome)) return;
+      capture('agent_setup_card_resolved', { outcome: outcome as AgentSetupCardOutcome });
+      return;
+    }
+    case 'outside_agent_setup_step': {
+      if (!isRecord(payload.properties)) return;
+      const { step, entry_point, client_kind, error_class } = payload.properties;
+      if (!(OUTSIDE_AGENT_SETUP_STEPS as readonly unknown[]).includes(step) || !(OUTSIDE_AGENT_SETUP_ENTRY_POINTS as readonly unknown[]).includes(entry_point)) return;
+      if (client_kind !== undefined && !(OUTSIDE_AGENT_CLIENT_KINDS as readonly unknown[]).includes(client_kind)) return;
+      if (error_class !== undefined && !(OUTSIDE_AGENT_SETUP_ERRORS as readonly unknown[]).includes(error_class)) return;
+      capture('outside_agent_setup_step', {
+        step: step as OutsideAgentSetupStep,
+        entry_point: entry_point as OutsideAgentSetupEntryPoint,
+        ...(client_kind === undefined ? {} : { client_kind: client_kind as OutsideAgentClientKind }),
+        ...(error_class === undefined ? {} : { error_class: error_class as OutsideAgentSetupError }),
+      });
+      return;
+    }
     case 'transcript_gap': {
       if (!isRecord(payload.properties)) return;
       const { agent_session_id, from_seq, to_seq } = payload.properties;
@@ -819,7 +861,7 @@ export function receiveRendererTelemetry(payload: RendererTelemetryEvent, render
     }
     case 'canvas_pan_measured': {
       const summary = panSummary(payload.properties);
-      if (summary !== undefined) capture('canvas_pan_measured', summary);
+      if (summary !== undefined) capture('canvas_pan_measured', { ...summary, ...gpuTelemetry.snapshot(summary.window_ms) });
       return;
     }
     case 'rate_limit_card_shown': {
@@ -903,6 +945,7 @@ export function receiveRendererException(payload: RendererExceptionReport): void
     {
       owner: failureOwner(value),
       subsystem: surface === 'frame-preload' ? 'frame-preload' : 'renderer',
+      process_type: 'renderer',
       mechanism,
       surface,
       ...(region === undefined ? {} : { region }),
